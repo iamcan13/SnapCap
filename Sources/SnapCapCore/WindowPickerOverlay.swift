@@ -1,0 +1,134 @@
+import AppKit
+
+/// 전체 화면 오버레이에서 마우스 아래 창을 강조하고 클릭으로 캡처 대상 창을 고른다.
+public final class WindowPickerOverlay {
+
+    /// nil이면 취소
+    public var onPick: (WindowInfo?) -> Void = { _ in }
+
+    private var windows: [NSWindow] = []
+    private var views: [WindowPickerView] = []
+    var windowInfos: [WindowInfo] = []
+    public private(set) var isShowing = false
+
+    public init() {}
+
+    public func show() {
+        guard !isShowing else { return }
+        isShowing = true
+        windowInfos = CaptureEngine.onScreenWindows()
+
+        for screen in NSScreen.screens {
+            let w = NSWindow(contentRect: screen.frame, styleMask: .borderless,
+                             backing: .buffered, defer: false)
+            w.isOpaque = false
+            w.backgroundColor = .clear
+            w.level = .screenSaver
+            w.hasShadow = false
+            w.acceptsMouseMovedEvents = true
+            w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+            let v = WindowPickerView(frame: NSRect(origin: .zero, size: screen.frame.size))
+            v.picker = self
+            v.screenFrame = screen.frame
+            w.contentView = v
+            w.makeKeyAndOrderFront(nil)
+            windows.append(w)
+            views.append(v)
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        NSCursor.pointingHand.push()
+        // 커서 위치 창을 먼저 강조
+        updateHover()
+        views.first?.window?.makeFirstResponder(views.first)
+    }
+
+    func refreshAll() {
+        for v in views { v.needsDisplay = true }
+    }
+
+    /// 커서 위치의 창을 찾아 강조 상태를 갱신
+    func updateHover() {
+        let p = NSEvent.mouseLocation
+        let hovered = CaptureEngine.window(at: p, in: windowInfos)
+        for v in views {
+            v.highlight = hovered
+        }
+        refreshAll()
+    }
+
+    func pick(_ info: WindowInfo?) {
+        guard isShowing else { return }
+        isShowing = false
+        for w in windows { w.orderOut(nil) }
+        windows.removeAll()
+        views.removeAll()
+        NSCursor.pop()
+        let cb = onPick
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { cb(info) }
+    }
+}
+
+final class WindowPickerView: NSView {
+
+    weak var picker: WindowPickerOverlay?
+    var screenFrame: CGRect = .zero
+    var highlight: WindowInfo?
+
+    override var acceptsFirstResponder: Bool { true }
+    override var isFlipped: Bool { true }
+
+    private func globalToLocalRect(_ r: CGRect) -> CGRect {
+        CGRect(x: r.minX - screenFrame.minX, y: screenFrame.maxY - r.maxY,
+               width: r.width, height: r.height)
+    }
+
+    override func mouseMoved(with event: NSEvent) { picker?.updateHover() }
+    override func mouseDragged(with event: NSEvent) { picker?.updateHover() }
+
+    override func mouseDown(with event: NSEvent) {
+        let p = NSEvent.mouseLocation
+        picker?.pick(CaptureEngine.window(at: p, in: picker?.windowInfos ?? []))
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53 { picker?.pick(nil) }   // Esc
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+
+        ctx.setFillColor(NSColor(white: 0, alpha: 0.34).cgColor)
+        ctx.fill(bounds)
+
+        guard let hl = highlight else { return }
+        let local = globalToLocalRect(hl.bounds)
+        guard local.intersects(bounds) else { return }
+
+        // 강조 영역은 원본이 보이도록 지우고 테두리 + 라벨
+        ctx.setBlendMode(.clear)
+        ctx.fill(local)
+        ctx.setBlendMode(.normal)
+
+        ctx.setStrokeColor(NSColor.systemBlue.cgColor)
+        ctx.setLineWidth(3)
+        ctx.stroke(local.insetBy(dx: 1.5, dy: 1.5))
+        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.9).cgColor)
+        ctx.setLineWidth(1)
+        ctx.stroke(local.insetBy(dx: 4.5, dy: 4.5))
+
+        let label = (hl.name.map { "\(hl.ownerName) — \($0)" } ?? hl.ownerName) as NSString
+        let font = NSFont.systemFont(ofSize: 13, weight: .medium)
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font, .foregroundColor: NSColor.white,
+        ]
+        let size = label.size(withAttributes: attrs)
+        var labelRect = CGRect(x: local.minX + 4, y: local.minY + 4,
+                               width: min(size.width + 20, bounds.width - 20), height: size.height + 10)
+        if labelRect.minY < 6 { labelRect.origin.y = local.minY + 6 }
+        ctx.setFillColor(NSColor.systemBlue.cgColor)
+        let rounded = NSBezierPath(roundedRect: labelRect, xRadius: 6, yRadius: 6)
+        ctx.addPath(rounded.cgPath)
+        ctx.fillPath()
+        label.draw(in: labelRect.insetBy(dx: 10, dy: 5), withAttributes: attrs)
+    }
+}
