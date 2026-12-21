@@ -55,10 +55,21 @@ public struct Stitcher {
             lastGray = gray   // 같은 내용이어도 최신 프레임으로 유지(미세 변화 대응)
             return .duplicate
         }
-        frames.append((frame, totalHeight - shift))   // 기존 내용과 shift만큼 겹침
-        totalHeight += shift
+        // shift는 gray(4배 다운샘플) 행 단위 — 프레임 픽셀로 환산해야 한다
+        let scrollPx = shift * downsample
+        // 새 프레임 top-down 오프셋 = 기존 총높이 − 오버랩 (오버랩 = frameHeight − scrollPx)
+        frames.append((frame, totalHeight + scrollPx - frameHeight))
+        totalHeight += scrollPx
         lastGray = gray
-        return .appended(shift: shift)
+        return .appended(shift: scrollPx)
+    }
+
+    /// 매칭이 신뢰할 수 있는 최대 스크롤 픽셀(프레임 픽셀 단위).
+    /// 탐색 밴드(new.height − minOverlapRows, 안전 마진 8행)를 벗어나는 스크롤은
+    /// 오버랩이 부족해 매칭이 엉뚱한 위치에서 성공 → 이어붙이기가 조용히 어긋난다.
+    public func maxScrollPixels(framePixelHeight: Int) -> Int {
+        let bandRows = max(0, framePixelHeight / downsample - minOverlapRows - 8)
+        return bandRows * downsample
     }
 
     /// 새 프레임이 이전 프레임에서 얼마나 위로 이동했는지(=스크롤 픽셀, gray 단위 × downsample) 탐색.

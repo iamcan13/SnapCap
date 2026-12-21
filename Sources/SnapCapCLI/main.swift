@@ -5,6 +5,11 @@ import SnapCapCore
 
 let args = Array(CommandLine.arguments.dropFirst())
 
+// 오버레이/편집기 컨트롤러 전역 보관 — 뷰의 역참조는 weak이고 콜백은 self를 캡처하지 않아,
+// 지역변수로 만들면 셋업 함수가 반환하는 순간 dealloc되어 mouseUp/Esc/팔레트 버튼이 모두 no-op이 된다.
+var liveOverlays: [ObjectIdentifier: AnyObject] = [:]
+var liveEditors: [EditorWindowController] = []
+
 func usage() {
     print("""
     SnapCap — 스크린캡처 + 편집 도구
@@ -83,6 +88,34 @@ func parseRect(_ s: String) -> CGRect? {
     return CGRect(x: parts[0], y: parts[1], width: parts[2], height: parts[3])
 }
 
+/// 미지 플래그·값 누락을 침묵 통과시키지 않는다 — 오타 플래그는 usage와 함께 즉시 실패(exit 2).
+func validateFlags() {
+    let knownFlags: Set<String> = ["-o", "--output", "--format", "--clipboard", "--no-clipboard",
+                                   "--delay", "--quiet", "--pick", "--rect", "--id", "--name",
+                                   "--front", "--list", "--screen", "--steps", "--interval",
+                                   "--scroll", "-h", "--help"]
+    let valueFlags: Set<String> = ["-o", "--output", "--format", "--delay", "--rect", "--id",
+                                   "--name", "--screen", "--steps", "--interval", "--scroll"]
+    // args[0]은 명령어이므로 제외
+    for (i, a) in args.enumerated() where i > 0 && a.hasPrefix("-") {
+        let parts = a.split(separator: "=", maxSplits: 1).map(String.init)
+        let base = parts[0]
+        guard knownFlags.contains(base) else {
+            FileHandle.standardError.write("오류: 알 수 없는 옵션 '\(a)'\n\n".data(using: .utf8)!)
+            usage()
+            exit(2)
+        }
+        // --flag value 형태에서 값 누락(다음 토큰이 없거나 또 다른 플래그) 감지
+        let inlineValue = parts.count > 1
+        if !inlineValue, valueFlags.contains(base),
+           i + 1 >= args.count || args[i + 1].hasPrefix("-") {
+            FileHandle.standardError.write("오류: 옵션 '\(base)'에는 값이 필요합니다.\n\n".data(using: .utf8)!)
+            usage()
+            exit(2)
+        }
+    }
+}
+
 let opts = Opts(
     output: optValue(["-o", "--output"]),
     format: optValue(["--format"]).flatMap { ImageFormat(rawValue: $0) },
@@ -153,6 +186,8 @@ func runInteractiveOverlay(_ setup: () -> Void) -> Never {
 
 guard let cmd = args.first else { usage(); exit(1) }
 
+validateFlags()
+
 switch cmd {
 case "help", "-h", "--help":
     usage()
@@ -173,7 +208,7 @@ case "full":
     prepareScreenPermission()
     if opts.delay > 0 { Thread.sleep(forTimeInterval: opts.delay) }
     guard let img = CaptureEngine.captureFullScreen(screenIndex: opts.screen) else {
-        fail("전체 화면 캡처 실패")
+        fail(opts.screen != nil ? "전체 화면 캡처 실패 — --screen \(opts.screen!): 해당 디스플레이가 없습니다 (`snapcap windows` 또는 시스템 정보로 디스플레이 번호 확인)" : "전체 화면 캡처 실패")
     }
     deliver(img)
     exit(0)
@@ -195,6 +230,7 @@ case "window":
     if opts.pick {
         runInteractiveOverlay {
             let picker = WindowPickerOverlay()
+            liveOverlays[ObjectIdentifier(picker)] = picker   // 콜백까지 생존 보장
             picker.onPick = { info in
                 guard let info else { exit(1) }
                 DispatchQueue.main.async {
@@ -231,6 +267,7 @@ case "region":
     if opts.pick {
         runInteractiveOverlay {
             let overlay = RegionOverlay()
+            liveOverlays[ObjectIdentifier(overlay)] = overlay   // 콜백까지 생존 보장
             overlay.onFinish = { rect in
                 guard let rect else { exit(1) }
                 DispatchQueue.main.async {
@@ -244,6 +281,10 @@ case "region":
             }
             overlay.show()
         }
+    }
+    // --rect는 줬는데 해석에 실패한 경우 — '플래그가 필요하다'는 오인 메시지 대신 형식 오류로 안내
+    if optValue(["--rect"]) != nil, opts.rect == nil {
+        fail("--rect 형식 오류: x,y,w,h (예: --rect 100,200,1200,800)")
     }
     guard let rect = opts.rect else {
         fail("region 명령은 --pick 또는 --rect x,y,w,h가 필요합니다.")
@@ -289,12 +330,16 @@ case "scroll":
     if opts.pick {
         runInteractiveOverlay {
             let overlay = RegionOverlay()
+            liveOverlays[ObjectIdentifier(overlay)] = overlay   // 콜백까지 생존 보장
             overlay.onFinish = { rect in
                 guard let rect else { exit(1) }
                 DispatchQueue.main.async { runScroll(rect: rect) }
             }
             overlay.show()
         }
+    }
+    if optValue(["--rect"]) != nil, opts.rect == nil {
+        fail("--rect 형식 오류: x,y,w,h (예: --rect 100,200,1200,800)")
     }
     guard let rect = opts.rect else {
         fail("scroll 명령은 --pick 또는 --rect x,y,w,h가 필요합니다.")
@@ -322,6 +367,10 @@ case "editor":
             image: cg,
             logicalWidth: nsimg.size.width > 0 ? nsimg.size.width : CGFloat(cg.width))
         let controller = EditorWindowController(image: cg, pixelScale: ps)
+        liveEditors.append(controller)   // 루프 반복마다 dealloc되지 않게 보관 (팔레트 target 보존)
+        controller.onClose = { [weak controller] in
+            liveEditors.removeAll { $0 === controller }
+        }
         controller.showWindow(nil)
         opened += 1
     }

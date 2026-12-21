@@ -20,6 +20,7 @@ public final class SetupWindowController: NSWindowController {
         win.isReleasedWhenClosed = false
         super.init(window: win)
         buildContent(in: win)
+        win.delegate = self   // X로 닫아도 권한 폴링 타이머가 정리되게 한다
         win.center()
     }
 
@@ -146,5 +147,14 @@ public final class SetupWindowController: NSWindowController {
         showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
+    }
+}
+
+extension SetupWindowController: NSWindowDelegate {
+    /// 완료 버튼뿐 아니라 X 닫기 경로에서도 폴링 타이머를 정리 — 앱 종료까지
+    /// 권한 폴링(AXIsProcessTrusted + CGPreflightScreenCaptureAccess)이 도는 것을 막는다.
+    public func windowWillClose(_ notification: Notification) {
+        timer?.invalidate()
+        timer = nil
     }
 }

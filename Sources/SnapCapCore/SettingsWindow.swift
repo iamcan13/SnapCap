@@ -30,7 +30,7 @@ final class KeyCaptureView: NSView {
         ctx.addPath(path.cgPath)
         ctx.strokePath()
 
-        let text = capturing ? "키를 누르세요… (⌘/⌥/⌃ 조합)" : displayText
+        let text = capturing ? "키를 누르세요… (⌘/⌥/⌃ 조합, Esc 취소, Delete 해제)" : displayText
         let attrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.monospacedSystemFont(ofSize: 12, weight: .medium),
             .foregroundColor: capturing ? NSColor.secondaryLabelColor : NSColor.labelColor,
@@ -59,6 +59,11 @@ final class KeyCaptureView: NSView {
 
     override func keyDown(with event: NSEvent) {
         guard capturing else { return }
+        // Esc: 캡처 취소 (조합 무관하게 항상 탈출 가능)
+        if event.keyCode == 53 {
+            window?.makeFirstResponder(nil)
+            return
+        }
         // Delete: 단축키 해제
         if event.keyCode == 51 || event.keyCode == 117 {
             displayText = "(해제)"
@@ -85,12 +90,44 @@ final class FlippedView: NSView {
     override var isFlipped: Bool { true }
 }
 
+/// 편집 기본값 슬라이더 — 드래그 중엔 값 라벨만 실시간 갱신(continuous)하고,
+/// 디스크 저장은 마우스 업/키보드 조작이 끝난 시점에 onEditEnd로 알려 딱 한 번만 한다.
+final class ValueSlider: NSSlider {
+    var onEditEnd: (() -> Void)?
+
+    init(value: Double, minValue: Double, maxValue: Double, identifier: String,
+         target: AnyObject?, action: Selector) {
+        super.init(frame: NSRect(x: 0, y: 0, width: 1, height: 1))
+        self.minValue = minValue
+        self.maxValue = maxValue
+        self.doubleValue = value
+        self.target = target
+        self.action = action
+        self.identifier = NSUserInterfaceItemIdentifier(identifier)
+        isContinuous = true   // 드래그 중에도 액션 호출 — 우측 값 라벨 실시간 갱신용
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    override func mouseUp(with event: NSEvent) {
+        super.mouseUp(with: event)
+        onEditEnd?()
+    }
+
+    override func keyDown(with event: NSEvent) {
+        super.keyDown(with: event)   // 방향키 조정은 매 입력 액션 호출
+        onEditEnd?()
+    }
+}
+
 /// 설정 창 — 글로벌 단축키, 에디터 도구 키, 편집 기본값, 닫기 동작
 public final class SettingsWindowController: NSWindowController {
 
     private var globalFields: [String: KeyCaptureView] = [:]
     private var editorFields: [String: NSTextField] = [:]
     private var copyOnCloseCheck: NSButton?
+    /// 편집 기본값 슬라이더 우측의 값 라벨 (identifier별: stroke/font/blur/pixel)
+    private var defaultValueLabels: [String: NSTextField] = [:]
 
     private let globalTitles: [(String, String)] = [
         ("full", "전체 화면 캡처"),
@@ -199,20 +236,25 @@ public final class SettingsWindowController: NSWindowController {
         addSectionTitle("편집 기본값")
         let d = s.editorDefaults
 
-        let strokeSlider = NSSlider(value: d.strokeWidth, minValue: 1, maxValue: 16,
-                                    target: self, action: #selector(defaultChanged))
-        addRow(label: "선 굵기", view: strokeSlider, height: 24)
-        let fontSlider = NSSlider(value: d.fontSize, minValue: 10, maxValue: 48,
-                                  target: self, action: #selector(defaultChanged))
-        addRow(label: "글자 크기", view: fontSlider, height: 24)
-        let blurSlider = NSSlider(value: Double(d.blurRadius), minValue: 4, maxValue: 80,
-                                  target: self, action: #selector(defaultChanged))
-        blurSlider.identifier = NSUserInterfaceItemIdentifier("blur")
-        addRow(label: "블러 반경(진짜 블러)", view: blurSlider, height: 24)
-        let pxSlider = NSSlider(value: Double(d.pixelateCell), minValue: 4, maxValue: 60,
-                                target: self, action: #selector(defaultChanged))
-        pxSlider.identifier = NSUserInterfaceItemIdentifier("pixel")
-        addRow(label: "모자이크 셀", view: pxSlider, height: 24)
+        // 슬라이더 + 우측 monospacedDigit 값 라벨. 도구 팔레트와 IntensityRange 상수를 공유해
+        // 설정 저장값이 팔레트 슬라이더 범위 밖에 놓이는 불일치를 막는다.
+        func addSliderRow(label: String, id: String, value: Double, range: ClosedRange<Double>) {
+            let sl = ValueSlider(value: value, minValue: range.lowerBound, maxValue: range.upperBound,
+                                 identifier: id, target: self, action: #selector(defaultChanged))
+            sl.onEditEnd = { [weak self] in self?.defaultValueEditEnded() }
+            let vl = NSTextField(labelWithString: "\(Int(value))")
+            vl.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+            vl.textColor = .secondaryLabelColor
+            vl.alignment = .right
+            vl.frame = NSRect(x: margin + labelW + fieldW + 12, y: y + 3, width: 42, height: 18)
+            defaultValueLabels[id] = vl
+            addRow(label: label, view: sl, height: 24)
+            content.addSubview(vl)
+        }
+        addSliderRow(label: "선 굵기", id: "stroke", value: d.strokeWidth, range: 1.0...16.0)
+        addSliderRow(label: "글자 크기", id: "font", value: d.fontSize, range: 10.0...48.0)
+        addSliderRow(label: "블러 반경(진짜 블러)", id: "blur", value: Double(d.blurRadius), range: IntensityRange.blur)
+        addSliderRow(label: "모자이크 셀", id: "pixel", value: Double(d.pixelateCell), range: IntensityRange.cell)
 
         y += 6
         let check = NSButton(checkboxWithTitle: "편집기 닫을 때 클립보드로 자동 복사", target: self, action: #selector(copyOnCloseToggled(_:)))
@@ -228,9 +270,22 @@ public final class SettingsWindowController: NSWindowController {
     // MARK: 변경 처리
 
     private func setGlobalKey(id: String, keyCode: Int, modifiers: UInt32) {
-        var s = SettingsManager.shared.settings
-        s.globalHotKeys[id] = HotKeyBinding(keyCode: keyCode, modifiers: Int(modifiers))
-        SettingsManager.shared.update(s)
+        let s = SettingsManager.shared.settings
+        // 중복 조합 검사 — 같은 (keyCode, modifiers)가 다른 기능에 이미 바인딩돼 있으면
+        // 두 번째 RegisterEventHotKey가 실패(-9878)하므로, 저장 전에 안내하고 보류한다.
+        let dup = s.globalHotKeys.first { (key, binding) in
+            key != id && binding.isActive && binding.keyCode == keyCode && binding.modifiers == Int(modifiers)
+        }
+        if let dupId = dup?.key {
+            NSSound.beep()
+            let dupTitle = globalTitles.first { $0.0 == dupId }?.1 ?? dupId
+            globalFields[id]?.setDisplay("⚠︎ \(dupTitle)와 중복")
+            return
+        }
+        var s2 = s
+        s2.globalHotKeys[id] = HotKeyBinding(keyCode: keyCode, modifiers: Int(modifiers))
+        SettingsManager.shared.update(s2)
+        globalFields[id]?.setDisplay(s2.globalHotKeys[id]?.display ?? "")
         onSettingsChanged?()
     }
 
@@ -251,18 +306,25 @@ public final class SettingsWindowController: NSWindowController {
         onSettingsChanged?()
     }
 
+    /// 슬라이더 드래그 중 — 디스크 쓰기 없이 값과 라벨만 갱신
     @objc private func defaultChanged(_ sender: NSSlider) {
         var s = SettingsManager.shared.settings
-        if sender.identifier?.rawValue == "blur" {
-            s.editorDefaults.blurRadius = Int(sender.doubleValue)
-        } else if sender.identifier?.rawValue == "pixel" {
-            s.editorDefaults.pixelateCell = Int(sender.doubleValue)
-        } else if sender.maxValue > 20 {
-            s.editorDefaults.fontSize = sender.doubleValue
-        } else {
-            s.editorDefaults.strokeWidth = sender.doubleValue
+        switch sender.identifier?.rawValue {
+        case "blur": s.editorDefaults.blurRadius = Int(sender.doubleValue)
+        case "pixel": s.editorDefaults.pixelateCell = Int(sender.doubleValue)
+        case "font": s.editorDefaults.fontSize = sender.doubleValue
+        default: s.editorDefaults.strokeWidth = sender.doubleValue
         }
-        SettingsManager.shared.update(s)
+        SettingsManager.shared.updateInMemory(s)
+        if let id = sender.identifier?.rawValue {
+            defaultValueLabels[id]?.stringValue = "\(Int(sender.doubleValue))"
+        }
+    }
+
+    /// 드래그 종료(마우스 업/키보드 조작) 시점에만 저장 + 열려 있는 편집기에 기본값 반영
+    private func defaultValueEditEnded() {
+        SettingsManager.shared.save()
+        onSettingsChanged?()
     }
 
     @objc private func copyOnCloseToggled(_ sender: NSButton) {

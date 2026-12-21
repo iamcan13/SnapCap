@@ -52,6 +52,8 @@ public final class EditorCanvas: NSView {
     /// Esc/⌘W — 기본 동작(클립보드 복사 + 닫기)을 윈도우 쪽에서 실행
     public var onCloseRequested: (() -> Void)?
     public var onCopyRequested: (() -> Void)?
+    /// 캔버스 드래그 시작/종료 (true = 드래그 시작) — 팔레트 커서 회피 토글용
+    public var onDragChange: ((Bool) -> Void)?
 
     let blurCache: [UUID: CGImage] = [:]
     var blurCacheMutable: [UUID: CGImage] = [:]
@@ -90,7 +92,8 @@ public final class EditorCanvas: NSView {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         wantsLayer = true
-        layer?.backgroundColor = NSColor(white: 0.12, alpha: 1).cgColor
+        // 다이내믹 창 배경색 — 어두운 고정색 대신 시스템 배경을 따라가 레터박스와 이미지가 구분된다
+        layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
 
         // 마지막 상태 → 설정 기본값 → 기본값
         let d = s.editorDefaults
@@ -110,6 +113,15 @@ public final class EditorCanvas: NSView {
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    /// 설정창에서 바꾼 편집 기본값을 열려 있는 캔버스에 재적용 (도구/색은 세션 유지)
+    public func applyEditorDefaults(_ d: SnapCapSettings.EditorDefaults) {
+        strokeWidth = CGFloat(d.strokeWidth)
+        fontSize = d.fontSize
+        blurRadius = d.blurRadius
+        pixelateCell = d.pixelateCell
+        needsDisplay = true
+    }
 
     /// 뷰 좌표를 top-down(좌상단 원점)으로 — 마우스 좌표와 렌더 좌표계를 맞춘다.
     /// (false이면 y가 반전돼 블러/모자이크가 대칭 위치의 내용을 가져오는 버그)
@@ -155,6 +167,18 @@ public final class EditorCanvas: NSView {
         let ir = imageRect
         let s = displayScale
         let ls = logicalSize
+
+        // 레터박스 배경 (다이내믹) — appearance 전환에도 따라가도록 draw마다 채운다
+        NSColor.windowBackgroundColor.setFill()
+        ctx.fill(bounds)
+
+        // 이미지 매트 + 소프트 섀도 — 어두운 스크린샷의 경계 소실 방지 (Preview.app 관례).
+        // 뷰 좌표에서 1pt 흰 매트로 어떤 이미지든 캡처 범위가 읽히게 한다.
+        ctx.saveGState()
+        ctx.setShadow(offset: .zero, blur: 14, color: NSColor.black.withAlphaComponent(0.5).cgColor)
+        ctx.setFillColor(NSColor.white.cgColor)
+        ctx.fill(ir.insetBy(dx: -1, dy: -1))
+        ctx.restoreGState()
 
         ctx.saveGState()
         ctx.translateBy(x: ir.minX, y: ir.minY)
@@ -203,6 +227,7 @@ public final class EditorCanvas: NSView {
     override public func mouseDown(with event: NSEvent) {
         endTextEditingIfNeeded()
         window?.makeFirstResponder(self)
+        onDragChange?(true)   // 드래그 중에만 팔레트가 커서를 피해 이동
         let lp = eventLogical(event)
         let inImage = imageRect.contains(convert(event.locationInWindow, from: nil))
 
@@ -223,8 +248,11 @@ public final class EditorCanvas: NSView {
                 mode = .none
             }
         case .text:
+            // 이미지 영역 밖 주석은 캔버스에만 보이고 저장물에는 없어 혼란을 준다 — 생성 금지
+            guard inImage else { return }
             beginTextAnnotation(at: lp)
         case .number:
+            guard inImage else { return }
             var st = state
             st.numberCounter += 1
             let a = Annotation(kind: .number, points: [lp], color: color,
@@ -287,7 +315,18 @@ public final class EditorCanvas: NSView {
     }
 
     override public func mouseUp(with event: NSEvent) {
-        defer { mode = .none; lastLogical = nil; pendingAnnotationId = nil }
+        defer { mode = .none; lastLogical = nil; pendingAnnotationId = nil; onDragChange?(false) }
+        // 이동/꼬리 드래그도 undo 가능하게 — 드래그 전 스냅샷을 push (defer가 mode를 .none으로
+        // 바꾸기 전에 판정해야 하므로 drawing 분기보다 앞에서 처리)
+        if mode == .moving || mode == .draggingTail {
+            if let snap = snapshotBeforeEdit, snap != state {
+                pushUndo(snap)
+            }
+            snapshotBeforeEdit = nil
+            needsDisplay = true
+            return
+        }
+        snapshotBeforeEdit = nil
         if mode == .drawing {
             guard let id = pendingAnnotationId,
                   let idx = state.annotations.firstIndex(where: { $0.id == id }) else { return }
@@ -317,7 +356,9 @@ public final class EditorCanvas: NSView {
         guard let last = undoStack.popLast() else { return }
         redoStack.append(state)
         state = last
-        blurCacheMutable = blurCacheMutable.filter { kv in state.annotations.contains { $0.id == kv.key } }
+        // 위치가 되돌아간 항목의 옛 위치 크롭 캐시가 남으면 엉뚱 내용이 늘려 그려지므로 전부 버린다.
+        // 재렌더는 보이는 항목에만 발생해 비용이 작다.
+        blurCacheMutable.removeAll()
     }
 
     public func redo() {
@@ -325,7 +366,7 @@ public final class EditorCanvas: NSView {
         guard let next = redoStack.popLast() else { return }
         undoStack.append(state)
         state = next
-        blurCacheMutable = blurCacheMutable.filter { kv in state.annotations.contains { $0.id == kv.key } }
+        blurCacheMutable.removeAll()
     }
 
     public var canUndo: Bool { !undoStack.isEmpty }
@@ -399,6 +440,11 @@ public final class EditorCanvas: NSView {
         field.frame = NSRect(x: top.x, y: top.y - fs - 8, width: w, height: fs + 8)
     }
 
+    /// 편집 중인 텍스트가 있으면 커밋 — 창 닫기/복사 전에 호출해 입력 내용이 복사본에 반영되게 한다
+    public func commitPendingText() {
+        if editingField != nil { commitText() }
+    }
+
     private func endTextEditingIfNeeded() {
         if editingField != nil { commitText() }
     }
@@ -431,8 +477,17 @@ public final class EditorCanvas: NSView {
         if value.isEmpty {
             if st.annotations[idx].kind.isBlur { blurCacheMutable.removeValue(forKey: id) }
             st.annotations.remove(at: idx)
+            // 빈 커밋(입력 없이 확정)은 생성 시 push한 undo 항목과 상쇄 — 그냥 push하면
+            // 첫 ⌘Z가 화면 변화 없이 소모된다. 기존 주석을 빈 값으로 지운 경우엔 정상 기록.
+            if let snap = undoStack.last, !snap.annotations.contains(where: { $0.id == id }) {
+                _ = undoStack.popLast()   // 생성 시 push분 폐기 — 생성-제거 상쇄
+                redoStack.removeAll()
+            } else {
+                pushUndo(state)
+            }
+        } else {
+            pushUndo(state)
         }
-        pushUndo(state)
         state = st
         selection = value.isEmpty ? nil : id
         removeEditingField()

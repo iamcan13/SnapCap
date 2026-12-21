@@ -76,6 +76,15 @@ public enum EditorTool: String, CaseIterable {
     }
 }
 
+/// 블러 계열 슬라이더 공통 범위 — 설정창과 편집기 팔레트가 같은 상수를 쓰게 통일.
+/// (설정 저장값이 팔레트 슬라이더 범위 밖에 놓이는 불일치 방지)
+public enum IntensityRange {
+    /// 가우시안 블러 반경
+    public static let blur = 4.0...80.0
+    /// 모자이크 셀 크기
+    public static let cell = 3.0...60.0
+}
+
 /// 편집 상태 (undo 단위 스냅샷)
 public struct EditorState {
     public var annotations: [Annotation]
@@ -86,6 +95,9 @@ public struct EditorState {
         self.numberCounter = numberCounter
     }
 }
+
+/// 이동/꼬리 드래그의 undo — 드래그 전 스냅샷과 비교해 변화가 있을 때만 push하기 위해 필요
+extension EditorState: Equatable {}
 
 /// 캡처 이미지 위에 얹히는 주석 하나.
 /// 좌표는 논리 단위(이미지 픽셀 ÷ pixelScale)이고, 원점은 좌상단.
@@ -190,6 +202,9 @@ public struct Annotation {
         kind == .bubble && hypot(p.x - tailPoint.x, p.y - tailPoint.y) <= radius
     }
 }
+
+/// 멤버 전부 Equatable — 신설 합성 (이동/꼬리 드래그 undo의 상태 비교용)
+extension Annotation: Equatable {}
 
 // MARK: - 손그림(스케치) 흔들기
 
@@ -563,12 +578,11 @@ public enum AnnotationRenderer {
         }
     }
 
-    /// 말풍선 본체(꼬리 제외) 영역 — 꼬리 방향에 따라 rect를 줄인다
+    /// 말풍선 본체(꼬리 제외) 영역 — 외곽선(bubblePath)이 진실의 원천.
+    /// 위 꼬리일 때 본체를 아래로 밀던 이전 구현은 텍스트가 외곽선보다 20px 아래에
+    /// 배치되어 좁은 말풍선에서 아래 경계를 벗어나므로, 항상 rect를 그대로 반환한다.
     private static func bubbleBodyRect(rect r: CGRect, tail: CGPoint) -> CGRect {
-        let tailH: CGFloat = 20
-        if tail.y > r.maxY { return r.insetBy(dx: 0, dy: 0) }                      // 아래 꼬리
-        if tail.y < r.minY { return r.applying(CGAffineTransform(translationX: 0, y: tailH)).insetBy(dx: 0, dy: 0) } // 위 꼬리 → 본체를 아래로 밀기
-        return r
+        r
     }
 
     /// 말풍선 패스 — 꼬리 끝점을 어디로 놓든 연결되도록
@@ -663,7 +677,18 @@ public enum AnnotationRenderer {
             if let img { blurCache[a.id] = img }
         }
         if let img {
-            ctx.draw(img, in: r)
+            // processedImage는 이미지 경계에 막혀 잘린(clamped) 크롭 — 잘린 크기를 전체 r에
+            // 늘려 그리지 않도록 가시 영역(vis)만 그린다. flipped CTM(top-down)에서 draw는
+            // 상하 반전으로 그리므로 로컬 언플립으로 보정(배경 이미지와 동일 처리).
+            let vis = r.intersection(CGRect(x: 0, y: 0,
+                                            width: CGFloat(base.width) / pixelScale,
+                                            height: CGFloat(base.height) / pixelScale))
+            guard vis.width > 1, vis.height > 1 else { return }
+            ctx.saveGState()
+            ctx.translateBy(x: 0, y: vis.maxY)
+            ctx.scaleBy(x: 1, y: -1)
+            ctx.draw(img, in: CGRect(x: vis.minX, y: 0, width: vis.width, height: vis.height))
+            ctx.restoreGState()
         } else {
             // 폴백: 반투명 검정
             ctx.setFillColor(CGColor(gray: 0, alpha: 0.6))

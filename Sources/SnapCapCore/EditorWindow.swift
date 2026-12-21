@@ -12,6 +12,9 @@ final class FloatingPalette: NSPanel {
         super.init(contentRect: contentRect,
                    styleMask: [.borderless, .nonactivatingPanel],
                    backing: .buffered, defer: false)
+        // .hudWindow 재질은 항상 어둡지만 라벨의 secondaryLabelColor는 effectiveAppearance를 따라
+        // 라이트 모드에서 검은 글자가 어두운 HUD에 찍힌다 — 팔레트 전체를 vibrantDark로 고정.
+        appearance = NSAppearance(named: .vibrantDark)
         level = .floating
         isOpaque = false
         backgroundColor = .clear
@@ -32,13 +35,16 @@ final class FloatingPalette: NSPanel {
         avoidTimer = nil
     }
 
-    /// 커서가 팔레트 근처(마진 48px)에 오면, 커서에서 벗어나는 방향으로 한 틱에 조금씩 이동.
-    /// 이동은 편집기 윈도우(작으면 화면) 안으로 클램프된다.
+    /// 커서가 팔레트 근처(마진 24px)에 오면, 커서에서 벗어나는 방향으로 한 틱에 조금씩 이동.
+    /// 커서가 팔레트 '위'에 있으면 이동하지 않는다(클릭 방해 금지) — 회피 자체는 캔버스 드래그 중에만
+    /// startAvoiding()으로 켜진다. 이동은 편집기 윈도우(작으면 화면) 안으로 클램프된다.
     private func avoidCursorTick() {
         guard isVisible else { return }
         let mouse = NSEvent.mouseLocation
         let frame = self.frame
-        let margin: CGFloat = 48
+        // 커서가 팔레트 위에 있으면 도망가지 않는다 — 그대로 두어야 버튼을 누를 수 있다
+        if frame.contains(mouse) { return }
+        let margin: CGFloat = 24
         let expanded = frame.insetBy(dx: -margin, dy: -margin)
         guard expanded.contains(mouse) else { return }
 
@@ -54,7 +60,7 @@ final class FloatingPalette: NSPanel {
         let len = max(1, hypot(dx, dy))
         dx /= len
         dy /= len
-        let step: CGFloat = 14   // 틱당 이동량 — 부드러운 회피
+        let step: CGFloat = 8   // 틱당 이동량 — 부드러운 회피
         var origin = frame.origin
         origin.x += dx * step
         origin.y += dy * step
@@ -104,6 +110,9 @@ public final class EditorWindowController: NSWindowController {
     public let canvas: EditorCanvas
     private let statusBar = NSTextField(labelWithString: "")
 
+    /// 창이 닫혔을 때 호출 — 호출부(AppDelegate 등)가 컨트롤러 참조를 정리할 수 있게 노출
+    public var onClose: (() -> Void)?
+
     private var palette: FloatingPalette?
     private var paletteRoot: NSView?
     private var toolButtons: [ToolButton] = []
@@ -113,8 +122,8 @@ public final class EditorWindowController: NSWindowController {
     private let undoButton = NSButton(image: NSImage(systemSymbolName: "arrow.uturn.backward", accessibilityDescription: "실행 취소")!, target: nil, action: nil)
     private let redoButton = NSButton(image: NSImage(systemSymbolName: "arrow.uturn.forward", accessibilityDescription: "다시 실행")!, target: nil, action: nil)
     private let copyButton = NSButton(image: NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: "클립보드 복사")!, target: nil, action: nil)
-    private let savePngButton = NSButton(image: NSImage(systemSymbolName: "square.and.arrow.down", accessibilityDescription: "PNG 저장")!, target: nil, action: nil)
-    private let saveJpgButton = NSButton(image: NSImage(systemSymbolName: "photo", accessibilityDescription: "JPEG 저장")!, target: nil, action: nil)
+    private let saveButton = NSButton(image: NSImage(systemSymbolName: "square.and.arrow.down", accessibilityDescription: "이미지 저장")!, target: nil, action: nil)
+    private var saveMenu: NSMenu?
 
     public static let defaultPalette: [NSColor] = [
         .systemRed, .systemOrange, .systemYellow, .systemGreen,
@@ -130,18 +139,22 @@ public final class EditorWindowController: NSWindowController {
         canvas.onToolChange = { [weak self] tool in self?.refreshSlider(tool) }
         canvas.onCloseRequested = { [weak self] in self?.closeWithCopy() }
         canvas.onCopyRequested = { [weak self] in self?.copyToClipboard(showStatus: true) }
+        // 커서 회피는 캔버스 드래그 중에만 — 상시 가동이면 팔레트 위 클릭까지 방해받는다
+        canvas.onDragChange = { [weak self] dragging in
+            if dragging { self?.palette?.startAvoiding() } else { self?.palette?.stopAvoiding() }
+        }
         win.center()
         palette?.orderFrontRegardless()
-        palette?.startAvoiding()
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
     /// 닫기(Esc/⌘W/창 닫기) 시 기본 동작: 클립보드 복사 후 닫기
     public func closeWithCopy() {
+        canvas.commitPendingText()   // 편집 중인 텍스트를 복사본에 반영
         if SettingsManager.shared.settings.copyOnClose {
             if let img = canvas.renderFinal() {
-                ImageOutput.copyToClipboard(img)
+                ImageOutput.copyToClipboard(img, pixelScale: canvas.pixelScale)
             }
         }
         window?.close()
@@ -149,14 +162,15 @@ public final class EditorWindowController: NSWindowController {
 
     /// 창 닫기 버튼(X)으로 닫을 때도 자동 복사
     public func windowShouldClose(_ sender: NSWindow) -> Bool {
+        canvas.commitPendingText()   // 편집 중인 텍스트를 복사본에 반영
         if sender === window, SettingsManager.shared.settings.copyOnClose,
            let img = canvas.renderFinal() {
-            ImageOutput.copyToClipboard(img)
+            ImageOutput.copyToClipboard(img, pixelScale: canvas.pixelScale)
         }
         return true
     }
 
-    /// 창이 닫힐 때: 편집 상태 저장 + 팔레트 정리
+    /// 창이 닫힐 때: 편집 상태 저장 + 팔레트 정리 + onClose 통지(호출부 참조 정리)
     public func windowWillClose(_ notification: Notification) {
         EditorCanvas.lastColorIndex = canvas.colorIndex
         EditorCanvas.lastStrokeWidth = canvas.strokeWidth
@@ -166,17 +180,21 @@ public final class EditorWindowController: NSWindowController {
         palette?.stopAvoiding()
         palette?.close()
         palette = nil
+        onClose?()
     }
 
-    /// 설정 변경(도구 단축키 등)을 열려 있는 팔레트/캔버스에 반영
+    /// 설정 변경(도구 단축키·편집 기본값 등)을 열려 있는 팔레트/캔버스에 반영
     public func syncSettings() {
         canvas.toolKeyMap = EditorTool.keyMap(from: SettingsManager.shared.settings.editorKeys)
+        canvas.applyEditorDefaults(SettingsManager.shared.settings.editorDefaults)
         refreshToolKeyLabels()
+        refreshSlider(canvas.tool)
     }
 
     private func copyToClipboard(showStatus: Bool) {
+        canvas.commitPendingText()   // 편집 중인 텍스트를 복사본에 반영
         guard let img = canvas.renderFinal() else { setStatus("렌더링 실패"); return }
-        ImageOutput.copyToClipboard(img)
+        ImageOutput.copyToClipboard(img, pixelScale: canvas.pixelScale)
         if showStatus { setStatus("클립보드에 복사됨 ✓") }
     }
 
@@ -211,7 +229,158 @@ public final class EditorWindowController: NSWindowController {
     // MARK: - 플로팅 팔레트
 
     private func buildPalette(for win: NSWindow) {
-        let paletteSize = NSSize(width: 660, height: 108)
+        // 2줄 레이아웃: 1줄(도구+선택+undo/redo+복사/저장), 2줄(색상+슬라이더+상태).
+        // 이전 1줄 구성은 실제 폭 ~1,030pt로 660pt 팔레트를 초과해 우측 요소(복사/저장)가 클립됐다.
+        let spacing: CGFloat = 5
+        let inset: CGFloat = 12
+        let rowHeight: CGFloat = 40
+        let rowGap: CGFloat = 8
+        var row1Fixed: CGFloat = 0
+        var row1Count = 0
+        var row2Fixed: CGFloat = 0
+        var row2Count = 0
+        func add(_ row: NSStackView, _ v: NSView, fixed: CGFloat, isRow1: Bool) {
+            row.addArrangedSubview(v)
+            if isRow1 { row1Fixed += fixed; row1Count += 1 } else { row2Fixed += fixed; row2Count += 1 }
+        }
+
+        let row1 = NSStackView()
+        row1.orientation = .horizontal
+        row1.spacing = spacing
+        row1.alignment = .centerY
+        let row2 = NSStackView()
+        row2.orientation = .horizontal
+        row2.spacing = spacing
+        row2.alignment = .centerY
+
+        let keyMap = SettingsManager.shared.toolKeyReverseMap
+
+        // 1줄: 도구 (모자이크 제외 — 블러는 진짜 부드러운 블러 하나)
+        for tool in EditorTool.uiTools where tool != .select {
+            let b = ToolButton(tool: tool)
+            b.image = NSImage(systemSymbolName: tool.symbol, accessibilityDescription: tool.label)
+            b.contentTintColor = NSColor.white
+            b.imagePosition = .imageOnly
+            b.toolTip = tool.keyMapTooltip(SettingsManager.shared.settings.editorKeys[tool.rawValue])
+            b.keyLabel = keyMap[tool] ?? ""
+            b.target = self
+            b.action = #selector(toolTapped(_:))
+            b.widthAnchor.constraint(equalToConstant: 34).isActive = true
+            b.heightAnchor.constraint(equalToConstant: rowHeight).isActive = true
+            toolButtons.append(b)
+            add(row1, b, fixed: 34, isRow1: true)
+        }
+        add(row1, makeSeparator(), fixed: 1, isRow1: true)
+
+        // 선택 도구
+        let sel = ToolButton(tool: .select)
+        sel.image = NSImage(systemSymbolName: EditorTool.select.symbol, accessibilityDescription: "선택")
+        sel.contentTintColor = NSColor.white
+        sel.imagePosition = .imageOnly
+        sel.toolTip = "선택/이동"
+        sel.keyLabel = keyMap[.select] ?? ""
+        sel.target = self
+        sel.action = #selector(toolTapped(_:))
+        sel.widthAnchor.constraint(equalToConstant: 34).isActive = true
+        sel.heightAnchor.constraint(equalToConstant: rowHeight).isActive = true
+        toolButtons.append(sel)
+        add(row1, sel, fixed: 34, isRow1: true)
+        add(row1, makeSeparator(), fixed: 1, isRow1: true)
+
+        // undo/redo — 폭·높이를 고정해 들쭉날쭉 제거
+        undoButton.bezelStyle = .shadowlessSquare
+        undoButton.contentTintColor = NSColor.white
+        undoButton.imagePosition = .imageOnly
+        undoButton.target = self
+        undoButton.action = #selector(undoTapped)
+        undoButton.widthAnchor.constraint(equalToConstant: 30).isActive = true
+        undoButton.heightAnchor.constraint(equalToConstant: rowHeight).isActive = true
+        add(row1, undoButton, fixed: 30, isRow1: true)
+        redoButton.bezelStyle = .shadowlessSquare
+        redoButton.contentTintColor = NSColor.white
+        redoButton.imagePosition = .imageOnly
+        redoButton.target = self
+        redoButton.action = #selector(redoTapped)
+        redoButton.widthAnchor.constraint(equalToConstant: 30).isActive = true
+        redoButton.heightAnchor.constraint(equalToConstant: rowHeight).isActive = true
+        add(row1, redoButton, fixed: 30, isRow1: true)
+        add(row1, makeSeparator(), fixed: 1, isRow1: true)
+
+        // 복사 + 저장 (PNG·JPEG를 하나의 저장 버튼 팝업 메뉴로 통합 — 1줄 폭 절약)
+        copyButton.bezelStyle = .shadowlessSquare
+        copyButton.contentTintColor = NSColor.white
+        copyButton.imagePosition = .imageOnly
+        copyButton.toolTip = "클립보드로 복사"
+        copyButton.target = self
+        copyButton.action = #selector(copyTapped)
+        copyButton.widthAnchor.constraint(equalToConstant: 30).isActive = true
+        copyButton.heightAnchor.constraint(equalToConstant: rowHeight).isActive = true
+        add(row1, copyButton, fixed: 30, isRow1: true)
+
+        let menu = NSMenu()
+        let pngItem = NSMenuItem(title: "PNG로 저장", action: #selector(savePngTapped), keyEquivalent: "")
+        pngItem.target = self
+        menu.addItem(pngItem)
+        let jpgItem = NSMenuItem(title: "JPEG로 저장", action: #selector(saveJpgTapped), keyEquivalent: "")
+        jpgItem.target = self
+        menu.addItem(jpgItem)
+        saveMenu = menu
+        saveButton.bezelStyle = .shadowlessSquare
+        saveButton.contentTintColor = NSColor.white
+        saveButton.imagePosition = .imageOnly
+        saveButton.toolTip = "이미지로 저장 (PNG/JPEG)"
+        saveButton.target = self
+        saveButton.action = #selector(saveTapped(_:))
+        saveButton.widthAnchor.constraint(equalToConstant: 30).isActive = true
+        saveButton.heightAnchor.constraint(equalToConstant: rowHeight).isActive = true
+        add(row1, saveButton, fixed: 30, isRow1: true)
+
+        // 2줄: 색상 스와치 + 컬러웰 + 슬라이더 + 상태 표시
+        for c in Self.defaultPalette {
+            let sw = ColorSwatchButton(color: c)
+            sw.target = self
+            sw.action = #selector(colorTapped(_:))
+            sw.widthAnchor.constraint(equalToConstant: 18).isActive = true
+            sw.heightAnchor.constraint(equalToConstant: 18).isActive = true
+            swatches.append(sw)
+            add(row2, sw, fixed: 18, isRow1: false)
+        }
+        let well = NSColorWell()
+        if #available(macOS 13.0, *) { well.colorWellStyle = .minimal }   // HUD 톤 정합
+        well.target = self
+        well.action = #selector(colorWellChanged(_:))
+        well.widthAnchor.constraint(equalToConstant: 24).isActive = true
+        well.heightAnchor.constraint(equalToConstant: 24).isActive = true
+        add(row2, well, fixed: 24, isRow1: false)
+        add(row2, makeSeparator(), fixed: 1, isRow1: false)
+
+        // 폭을 고정 + 등폭 글꼴로 도구 전환 시 라벨 폭 변동(좌우 흔들림) 제거
+        let label = NSTextField(labelWithString: "선 굵기")
+        label.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+        label.textColor = .secondaryLabelColor
+        label.alignment = .right
+        label.widthAnchor.constraint(equalToConstant: 88).isActive = true
+        sliderLabel = label
+        add(row2, label, fixed: 88, isRow1: false)
+        let sl = NSSlider(value: 3, minValue: 1, maxValue: 40, target: self, action: #selector(sliderChanged(_:)))
+        sl.controlSize = .small
+        sl.widthAnchor.constraint(equalToConstant: 110).isActive = true
+        slider = sl
+        add(row2, sl, fixed: 110, isRow1: false)
+
+        statusBar.stringValue = ""
+        statusBar.font = NSFont.systemFont(ofSize: 10)
+        statusBar.textColor = .secondaryLabelColor
+        statusBar.lineBreakMode = .byTruncatingTail
+        statusBar.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        add(row2, statusBar, fixed: 0, isRow1: false)
+
+        // 폭 보장: sum(고정폭) + 간격 + insets ≤ 팔레트 폭 — 계산이 넘으면 팔레트를 키운다
+        let required1 = inset * 2 + row1Fixed + spacing * CGFloat(max(0, row1Count - 1))
+        let required2 = inset * 2 + row2Fixed + spacing * CGFloat(max(0, row2Count - 1))
+        let paletteSize = NSSize(width: max(660, required1.rounded(.up), required2.rounded(.up)),
+                                 height: inset * 2 + rowHeight * 2 + rowGap)
+
         // 편집기 윈도우 우상단 위쪽에 초기 배치
         var origin = win.frame.origin
         origin.x = win.frame.maxX - paletteSize.width - 24
@@ -231,122 +400,20 @@ public final class EditorWindowController: NSWindowController {
             self?.window?.frame ?? NSScreen.main?.visibleFrame ?? .zero
         }
 
-        let stack = NSStackView()
-        stack.orientation = .horizontal
-        stack.spacing = 5
-        stack.edgeInsets = NSEdgeInsets(top: 12, left: 14, bottom: 10, right: 14)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(stack)
+        let column = NSStackView(views: [row1, row2])
+        column.orientation = .vertical
+        column.spacing = rowGap
+        column.alignment = .leading
+        column.edgeInsets = NSEdgeInsets(top: inset, left: inset, bottom: inset, right: inset)
+        column.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(column)
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            stack.topAnchor.constraint(equalTo: root.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            column.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            column.topAnchor.constraint(equalTo: root.topAnchor),
+            column.bottomAnchor.constraint(equalTo: root.bottomAnchor),
         ])
-
-        let keyMap = SettingsManager.shared.toolKeyReverseMap
-
-        // 1줄: 도구 (모자이크 제외 — 블러는 진짜 부드러운 블러 하나)
-        for tool in EditorTool.uiTools where tool != .select {
-            let b = ToolButton(tool: tool)
-            b.image = NSImage(systemSymbolName: tool.symbol, accessibilityDescription: tool.label)
-            b.contentTintColor = NSColor.white
-            b.imagePosition = .imageOnly
-            b.toolTip = tool.keyMapTooltip(SettingsManager.shared.settings.editorKeys[tool.rawValue])
-            b.keyLabel = keyMap[tool] ?? ""
-            b.target = self
-            b.action = #selector(toolTapped(_:))
-            b.widthAnchor.constraint(equalToConstant: 34).isActive = true
-            b.heightAnchor.constraint(equalToConstant: 40).isActive = true
-            toolButtons.append(b)
-            stack.addArrangedSubview(b)
-        }
-        stack.addArrangedSubview(makeSeparator())
-
-        // 2줄: 선택 도구 + 색상 + 굵기 + undo/redo + 내보내기
-        let sel = ToolButton(tool: .select)
-        sel.image = NSImage(systemSymbolName: EditorTool.select.symbol, accessibilityDescription: "선택")
-        sel.contentTintColor = NSColor.white
-        sel.imagePosition = .imageOnly
-        sel.toolTip = "선택/이동"
-        sel.keyLabel = keyMap[.select] ?? ""
-        sel.target = self
-        sel.action = #selector(toolTapped(_:))
-        sel.widthAnchor.constraint(equalToConstant: 34).isActive = true
-        sel.heightAnchor.constraint(equalToConstant: 40).isActive = true
-        toolButtons.append(sel)
-        stack.addArrangedSubview(sel)
-        stack.addArrangedSubview(makeSeparator())
-
-        for c in Self.defaultPalette {
-            let sw = ColorSwatchButton(color: c)
-            sw.target = self
-            sw.action = #selector(colorTapped(_:))
-            sw.widthAnchor.constraint(equalToConstant: 18).isActive = true
-            sw.heightAnchor.constraint(equalToConstant: 18).isActive = true
-            swatches.append(sw)
-            stack.addArrangedSubview(sw)
-        }
-        let well = NSColorWell()
-        well.target = self
-        well.action = #selector(colorWellChanged(_:))
-        well.widthAnchor.constraint(equalToConstant: 30).isActive = true
-        well.heightAnchor.constraint(equalToConstant: 22).isActive = true
-        stack.addArrangedSubview(well)
-        stack.addArrangedSubview(makeSeparator())
-
-        let label = NSTextField(labelWithString: "선 굵기")
-        label.font = NSFont.systemFont(ofSize: 10)
-        label.textColor = .secondaryLabelColor
-        sliderLabel = label
-        stack.addArrangedSubview(label)
-        let sl = NSSlider(value: 3, minValue: 1, maxValue: 40, target: self, action: #selector(sliderChanged(_:)))
-        sl.controlSize = .small
-        sl.widthAnchor.constraint(equalToConstant: 110).isActive = true
-        slider = sl
-        stack.addArrangedSubview(sl)
-        stack.addArrangedSubview(makeSeparator())
-
-        undoButton.bezelStyle = .shadowlessSquare
-        undoButton.contentTintColor = NSColor.white
-        undoButton.imagePosition = .imageOnly
-        undoButton.target = self
-        undoButton.action = #selector(undoTapped)
-        redoButton.bezelStyle = .shadowlessSquare
-        redoButton.contentTintColor = NSColor.white
-        redoButton.imagePosition = .imageOnly
-        redoButton.target = self
-        redoButton.action = #selector(redoTapped)
-        stack.addArrangedSubview(undoButton)
-        stack.addArrangedSubview(redoButton)
-        stack.addArrangedSubview(makeSeparator())
-
-        copyButton.bezelStyle = .shadowlessSquare
-        copyButton.contentTintColor = NSColor.white
-        copyButton.imagePosition = .imageOnly
-        copyButton.toolTip = "클립보드로 복사"
-        copyButton.target = self
-        copyButton.action = #selector(copyTapped)
-        savePngButton.bezelStyle = .shadowlessSquare
-        savePngButton.contentTintColor = NSColor.white
-        savePngButton.imagePosition = .imageOnly
-        savePngButton.toolTip = "PNG로 저장"
-        savePngButton.target = self
-        savePngButton.action = #selector(savePngTapped)
-        saveJpgButton.bezelStyle = .shadowlessSquare
-        saveJpgButton.contentTintColor = NSColor.white
-        saveJpgButton.imagePosition = .imageOnly
-        saveJpgButton.toolTip = "JPEG로 저장"
-        saveJpgButton.target = self
-        saveJpgButton.action = #selector(saveJpgTapped)
-        stack.addArrangedSubview(copyButton)
-        stack.addArrangedSubview(savePngButton)
-        stack.addArrangedSubview(saveJpgButton)
-
-        statusBar.stringValue = ""
-        statusBar.font = NSFont.systemFont(ofSize: 10)
-        statusBar.textColor = .secondaryLabelColor
-        stack.addArrangedSubview(statusBar)
+        row1.heightAnchor.constraint(equalToConstant: rowHeight).isActive = true
+        row2.heightAnchor.constraint(equalToConstant: rowHeight).isActive = true
 
         selectTool(canvas.tool)
         refreshSlider(canvas.tool)
@@ -420,9 +487,11 @@ public final class EditorWindowController: NSWindowController {
         let value: Double
         let range: ClosedRange<Double>
         if tool == .blurPixel {
-            value = Double(canvas.pixelateCell); range = 3...40
+            // 설정창과 IntensityRange 상수 공유 — 저장된 기본값(예: blurRadius 45)이
+            // 팔레트 슬라이더 범위 밖에 놓이는 불일치 제거
+            value = Double(canvas.pixelateCell); range = IntensityRange.cell
         } else if tool == .blurGaussian {
-            value = Double(canvas.blurRadius); range = 4...40
+            value = Double(canvas.blurRadius); range = IntensityRange.blur
         } else if tool == .text || tool == .bubble || tool == .number {
             value = Double(canvas.fontSize); range = 10...48
         } else {
@@ -454,6 +523,13 @@ public final class EditorWindowController: NSWindowController {
 
     @objc private func copyTapped() {
         copyToClipboard(showStatus: true)
+    }
+
+    /// 저장 버튼 — 버튼 아래에 PNG/JPEG 메뉴를 띄운다
+    @objc private func saveTapped(_ sender: NSButton) {
+        guard let menu = saveMenu else { return }
+        let origin = sender.convert(NSPoint(x: sender.bounds.minX, y: sender.bounds.maxY + 4), to: nil)
+        menu.popUp(positioning: nil, at: origin, in: sender.window?.contentView)
     }
 
     @objc private func savePngTapped() { save(format: .png) }

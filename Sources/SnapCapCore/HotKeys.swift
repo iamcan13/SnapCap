@@ -21,6 +21,12 @@ public final class HotKeyManager {
 
     /// 단축키를 등록한다. `modifiers`는 Carbon modifier(cmdKey, optionKey 등) 조합.
     public func register(keyCode: UInt32, modifiers: UInt32, handler: @escaping Handler) -> Int {
+        // 방어책: keyCode 0 + 무모디파이어 등록은 kVK_ANSI_A 단일키 전역 핫키가 되어
+        // 시스템 전역 알파벳 A 입력을 삼키는 오염 사고를 일으킨다 — 거부.
+        if keyCode == 0 && modifiers == 0 {
+            NSLog("SnapCap: 무효한 핫키 등록 거부 (keyCode=0, modifiers=0)")
+            return -1
+        }
         installIfNeeded()
         let id = nextRefID
         nextRefID += 1

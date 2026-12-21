@@ -92,9 +92,11 @@ public enum CaptureEngine {
         }
         guard !slices.isEmpty else { throw CaptureError.captureFailed("영역이 어떤 디스플레이에도 걸치지 않습니다") }
 
-        let scale = slices.map { $0.scale }.min() ?? 2
-        let outW = max(1, Int((rect.width * scale).rounded()))
-        let outH = max(1, Int((rect.height * scale).rounded()))
+        // 기준 scale은 최댓값(품질 우선). 혼합 배율(1x+2x) 영역에서 2x가 다운샘플되지 않게 하고,
+        // 모든 배치 오프셋을 이 하나의 scale 픽셀 공간에서 정수 정렬해 1px 이음새를 막는다.
+        let refScale = slices.map { $0.scale }.max() ?? 2
+        let outW = max(1, Int((rect.width * refScale).rounded()))
+        let outH = max(1, Int((rect.height * refScale).rounded()))
 
         guard let ctx = CGContext(data: nil, width: outW, height: outH, bitsPerComponent: 8,
                                   bytesPerRow: outW * 4,
@@ -108,23 +110,31 @@ public enum CaptureEngine {
         for s in slices {
             let inter = rect.intersection(s.cgBounds)
             guard inter.width > 0, inter.height > 0 else { continue }
-            // 디스플레이 로컬, 좌상단 원점으로 변환
-            let sourceRect = CGRect(x: (inter.minX - s.cgBounds.minX).rounded(.down),
-                                    y: (s.cgBounds.maxY - inter.maxY).rounded(.down),
-                                    width: inter.width.rounded(.down),
-                                    height: inter.height.rounded(.down))
+            // 배치 rect의 모서리를 기준 scale 픽셀 공간에서 반올림 — 인접 슬라이스가 경계에서
+            // 정확히 맞닿는다(슬라이스별 개별 반올림 누적로 생기던 1px 갭 제거)
+            let pxMinX = ((inter.minX - rect.minX) * refScale).rounded(.down)
+            let pxMinY = ((inter.minY - rect.minY) * refScale).rounded(.down)
+            let pxMaxX = ((inter.maxX - rect.minX) * refScale).rounded(.down)
+            let pxMaxY = ((inter.maxY - rect.minY) * refScale).rounded(.down)
+            let dest = CGRect(x: pxMinX, y: pxMinY, width: pxMaxX - pxMinX, height: pxMaxY - pxMinY)
+            // dest를 다시 논리 좌표로 되돌려 디스플레이 로컬 소스 rect를 만든다 (정렬 일관성 유지)
+            let gMinX = rect.minX + dest.minX / refScale
+            let gMinY = rect.minY + dest.minY / refScale
+            let gW = dest.width / refScale, gH = dest.height / refScale
+            let sourceRect = CGRect(x: gMinX - s.cgBounds.minX,
+                                    y: s.cgBounds.maxY - (gMinY + gH),
+                                    width: gW,
+                                    height: gH)
             let config = SCStreamConfiguration()
             config.sourceRect = sourceRect
-            config.width = max(1, Int((sourceRect.width * scale).rounded()))
-            config.height = max(1, Int((sourceRect.height * scale).rounded()))
+            // 각 슬라이스는 자체 scale로 캡처하고, 캔버스(dest)에 기준 scale 크기로 배치한다
+            config.width = max(1, Int((dest.width * s.scale / refScale).rounded()))
+            config.height = max(1, Int((dest.height * s.scale / refScale).rounded()))
             config.showsCursor = false
             let filter = SCContentFilter(display: s.display, excludingWindows: [])
             let img = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-            // 출력 캔버스는 좌상단 원점(top-down) 픽셀 좌표
-            let dest = CGRect(x: ((inter.minX - rect.minX) * scale).rounded(.down),
-                              y: ((rect.maxY - inter.maxY) * scale).rounded(.down),
-                              width: CGFloat(config.width),
-                              height: CGFloat(config.height))
+            // 출력 비트맵 캔버스는 좌하단 원점(bottom-up) — rect.minY를 기준으로 아래에서 위로 배치한다.
+            // (rect.maxY 기준 top-down 거리로 넣으면 슬라이스가 상하 반전돼 합성됨)
             ctx.draw(img, in: dest)
         }
         guard let out = ctx.makeImage() else { throw CaptureError.captureFailed("이미지 합성 실패") }
@@ -132,10 +142,14 @@ public enum CaptureEngine {
     }
 
     /// 전체 화면 캡처. `screenIndex`가 nil이면 모든 디스플레이 합집합, 지정하면 해당 디스플레이만.
+    /// - Throws: `screenIndex`가 범위 밖이면 조용한 합집합 폴백 대신 실패로 알린다.
     public static func captureFullScreenAsync(screenIndex: Int? = nil) async throws -> CGImage {
         let content = try await loadShareableContent()
         let rect: CGRect
-        if let idx = screenIndex, content.displays.indices.contains(idx) {
+        if let idx = screenIndex {
+            guard content.displays.indices.contains(idx) else {
+                throw CaptureError.captureFailed("--screen \(idx): 해당 디스플레이가 없습니다")
+            }
             rect = CGDisplayBounds(content.displays[idx].displayID)
         } else {
             rect = content.displays
@@ -172,7 +186,7 @@ public enum CaptureEngine {
         }
     }
 
-    // MARK: - 동기 래퍼 (CLI 등 간단한 호출용)
+    // MARK: - 동기 래퍼 (CLI 전용 — 세마포어로 메인 스레드를 블록하므로 GUI는 async API를 쓸 것)
 
     public static func captureRegion(_ rect: CGRect) -> CGImage? {
         syncResult { try await captureRegionAsync(rect) }

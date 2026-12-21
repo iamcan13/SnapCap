@@ -78,7 +78,10 @@ public final class ScrollCapture {
             mainThread { o.onFinish(.failure(CaptureError.captureFailed("영역이 너무 작습니다"))) }
             return
         }
-        let scrollPx = CGFloat(o.scrollPixels ?? max(80, Int(o.rect.height * 0.7)))
+        // 재사용 인스턴스 대응: 이전 세션의 requestCancel 잔여가 새 세션 첫 프레임 전에
+        // 루프를 탈출시키는 것을 막는다 — 세션 시작 시 취소 플래그를 리셋.
+        lock.lock(); cancelled = false; lock.unlock()
+        var scrollPx = CGFloat(o.scrollPixels ?? max(80, Int(o.rect.height * 0.7)))
 
         // 스크롤이 해당 영역 위 요소에 전달되도록 포인터를 영역 중앙으로
         InputInjector.movePointer(CGPoint(x: o.rect.midX, y: o.rect.midY))
@@ -94,6 +97,16 @@ public final class ScrollCapture {
             guard let frame = CaptureEngine.captureRegion(o.rect) else {
                 mainThread { o.onFinish(.failure(CaptureError.captureFailed("프레임 캡처 실패"))) }
                 return
+            }
+            // 첫 프레임 실제 픽셀 높이로 스크롤량을 매칭 탐색 밴드 안으로 클램프 —
+            // 밴드를 넘는 스크롤은 매칭이 어긋나 이어붙이기가 깨진다
+            if stitcher.frames.isEmpty {
+                let maxScroll = CGFloat(stitcher.maxScrollPixels(framePixelHeight: frame.height))
+                scrollPx = min(scrollPx, maxScroll)
+                if scrollPx < 40 {
+                    mainThread { o.onFinish(.failure(CaptureError.captureFailed("영역이 너무 작습니다"))) }
+                    return
+                }
             }
             switch stitcher.append(frame) {
             case .appended:

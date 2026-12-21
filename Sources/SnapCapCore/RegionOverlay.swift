@@ -1,12 +1,23 @@
 import AppKit
 
+/// plain NSWindow + .borderless는 canBecomeKey == false(AppKit 표준 동작)라 key 상태가 될 수 없어
+/// keyDown(Esc)·mouseMoved 수신이 보장되지 않는다. 오버레이용 서브클래스가 key가 될 수 있게 허용한다.
+final class OverlayWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+}
+
 /// 전체 화면 오버레이에서 영역을 드래그해 선택한다. 확정 시 CG 좌표(CGRect, 좌하단 원점)로 콜백.
 public final class RegionOverlay {
+
+    /// 자가 수명 관리: show()부터 finish() 콜백 완료까지 인스턴스를 스스로 보관한다.
+    /// 뷰의 역참조는 weak이고 onFinish 클로저는 self를 캡처하지 않아, 호출부가 참조를
+    /// 보관하지 않으면 액션 함수가 반환하는 순간 dealloc되어 mouseUp/Esc의 finish가 영구 no-op이 된다.
+    private static var live: [ObjectIdentifier: RegionOverlay] = [:]
 
     /// rect가 nil이면 취소
     public var onFinish: (CGRect?) -> Void = { _ in }
 
-    private var windows: [NSWindow] = []
+    private var windows: [OverlayWindow] = []
     private var views: [RegionOverlayView] = []
     public private(set) var isShowing = false
 
@@ -15,9 +26,10 @@ public final class RegionOverlay {
     public func show() {
         guard !isShowing else { return }
         isShowing = true
+        Self.live[ObjectIdentifier(self)] = self
         for screen in NSScreen.screens {
-            let w = NSWindow(contentRect: screen.frame, styleMask: .borderless,
-                             backing: .buffered, defer: false)
+            let w = OverlayWindow(contentRect: screen.frame, styleMask: .borderless,
+                                  backing: .buffered, defer: false)
             w.isOpaque = false
             w.backgroundColor = .clear
             w.level = .screenSaver
@@ -59,7 +71,11 @@ public final class RegionOverlay {
         views.removeAll()
         NSCursor.pop()
         let cb = onFinish
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { cb(rect) }
+        let key = ObjectIdentifier(self)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            cb(rect)
+            Self.live[key] = nil   // 콜백 완료 시점에 해제 — 여기서 self 수명이 끝난다
+        }
     }
 }
 

@@ -13,11 +13,12 @@ public struct HotKeyBinding: Codable, Equatable {
     }
 
     public var display: String {
-        if keyCode == 0 { return "(해제)" }
+        // keyCode 0 + 무모디파이어만이 '해제'. ⌘A(keyCode 0, modifiers 768) 같은 합법 바인딩은 정상 표시
+        if keyCode == 0 && modifiers == 0 { return "(해제)" }
         return HotKeyUtil.displayString(keyCode: UInt32(keyCode), modifiers: UInt32(modifiers))
     }
     /// 등록 가능한 바인딩인지 (해제 상태가 아닌지)
-    public var isActive: Bool { keyCode != 0 }
+    public var isActive: Bool { keyCode != 0 || modifiers != 0 }
 }
 
 /// 에디터 기본값 + 단축키 설정
@@ -67,7 +68,7 @@ public struct SnapCapSettings: Codable, Equatable {
 }
 
 extension EditorTool {
-    /// 도구 전환 기본 키 (한 손 왼쪽 위주)
+    /// 도구 전환 기본 키 (한 손 왼쪽 위주) — 모자이크(blurPixel)는 UI에서 뺐으므로 매핑도 없다
     public static var defaultKeyMap: [String: String] {
         [
             EditorTool.select.rawValue: "v",
@@ -79,7 +80,6 @@ extension EditorTool {
             EditorTool.bubble.rawValue: "s",
             EditorTool.brush.rawValue: "b",
             EditorTool.marker.rawValue: "m",
-            EditorTool.blurPixel.rawValue: "p",
             EditorTool.blurGaussian.rawValue: "g",
             EditorTool.blurSolid.rawValue: "x",
             EditorTool.number.rawValue: "n",
@@ -89,7 +89,9 @@ extension EditorTool {
     public static func keyMap(from dict: [String: String]) -> [String: EditorTool] {
         var result: [String: EditorTool] = [:]
         for (k, v) in dict {
-            guard let t = EditorTool(rawValue: k), !v.isEmpty else { continue }
+            // UI에 없는 도구(blurPixel 등 오염된 settings.json 분)까지 걸러 없는 도구가
+            // 단축키로 선택돼 슬라이더만 바뀌는 미스매치를 막는다
+            guard let t = EditorTool(rawValue: k), EditorTool.uiTools.contains(t), !v.isEmpty else { continue }
             result[v.lowercased()] = t
         }
         return result
@@ -122,8 +124,22 @@ public final class SettingsManager {
 
     private static func load(from url: URL) -> SnapCapSettings? {
         guard let data = try? Data(contentsOf: url) else { return nil }
-        let dec = JSONDecoder()
-        return try? dec.decode(SnapCapSettings.self, from: data)
+        do {
+            return try JSONDecoder().decode(SnapCapSettings.self, from: data)
+        } catch {
+            // 스키마 불일치/손상 — 조용히 기본값으로 덮어쓰면 사용자 설정(단축키·기본값)이
+            // 흔적 없이 사라지므로, 원본을 .bak으로 보존한 뒤 기본값을 쓴다.
+            let bak = url.deletingPathExtension().appendingPathExtension("json.bak")
+            try? FileManager.default.removeItem(at: bak)
+            try? FileManager.default.copyItem(at: url, to: bak)
+            NSLog("SnapCap: settings.json 해석 실패 (\(error.localizedDescription)) — \(bak.path)로 백업 후 기본값 사용")
+            return nil
+        }
+    }
+
+    /// 디스크 쓰기 없이 메모리만 갱신 — 슬라이더 드래그 중 틱마다 저장하지 않기 위함
+    public func updateInMemory(_ newSettings: SnapCapSettings) {
+        settings = newSettings
     }
 
     public func update(_ newSettings: SnapCapSettings) {
@@ -135,7 +151,7 @@ public final class SettingsManager {
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         if let data = try? enc.encode(settings) {
-            try? data.write(to: url)
+            try? data.write(to: url, options: .atomic)
         }
     }
 

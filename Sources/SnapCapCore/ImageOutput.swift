@@ -37,10 +37,15 @@ public enum ImageOutput {
     }
 
     /// 클립보드에 이미지 복사 (PNG 데이터 + NSImage)
-    public static func copyToClipboard(_ image: CGImage) {
+    /// - Parameter pixelScale: Retina 캡처(2x)는 `2`를 넣어 논리 크기 NSImage를 만든다.
+    ///   지정하지 않으면 픽셀 크기가 그대로 72dpi 크기로 취급돼 Slack/문서에 두 배로 붙는다.
+    public static func copyToClipboard(_ image: CGImage, pixelScale: CGFloat = 1) {
+        let scale = max(1, pixelScale)
         let pb = NSPasteboard.general
         pb.clearContents()
-        let ns = NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
+        let ns = NSImage(cgImage: image,
+                         size: NSSize(width: CGFloat(image.width) / scale,
+                                      height: CGFloat(image.height) / scale))
         pb.writeObjects([ns])
         if let data = pngData(image) { pb.setData(data, forType: .png) }
     }

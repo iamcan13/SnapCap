@@ -3,10 +3,14 @@ import AppKit
 /// 전체 화면 오버레이에서 마우스 아래 창을 강조하고 클릭으로 캡처 대상 창을 고른다.
 public final class WindowPickerOverlay {
 
+    /// 자가 수명 관리: show()부터 pick() 콜백 완료까지 인스턴스를 스스로 보관한다.
+    /// (RegionOverlay.live와 동일한 dealloc 문제 — 호출부가 참조를 버리면 mouseDown/Esc가 no-op)
+    private static var live: [ObjectIdentifier: WindowPickerOverlay] = [:]
+
     /// nil이면 취소
     public var onPick: (WindowInfo?) -> Void = { _ in }
 
-    private var windows: [NSWindow] = []
+    private var windows: [OverlayWindow] = []
     private var views: [WindowPickerView] = []
     var windowInfos: [WindowInfo] = []
     public private(set) var isShowing = false
@@ -16,11 +20,12 @@ public final class WindowPickerOverlay {
     public func show() {
         guard !isShowing else { return }
         isShowing = true
+        Self.live[ObjectIdentifier(self)] = self
         windowInfos = CaptureEngine.onScreenWindows()
 
         for screen in NSScreen.screens {
-            let w = NSWindow(contentRect: screen.frame, styleMask: .borderless,
-                             backing: .buffered, defer: false)
+            let w = OverlayWindow(contentRect: screen.frame, styleMask: .borderless,
+                                  backing: .buffered, defer: false)
             w.isOpaque = false
             w.backgroundColor = .clear
             w.level = .screenSaver
@@ -64,7 +69,11 @@ public final class WindowPickerOverlay {
         views.removeAll()
         NSCursor.pop()
         let cb = onPick
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { cb(info) }
+        let key = ObjectIdentifier(self)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            cb(info)
+            Self.live[key] = nil   // 콜백 완료 시점에 해제 — 여기서 self 수명이 끝난다
+        }
     }
 }
 
