@@ -1,20 +1,59 @@
 import AppKit
 import ApplicationServices
 
-/// 첫 실행 권한 셋업 마법사 — 화면 녹화 / 접근성 권한 상태 표시 + 시스템 설정 바로가기
+/// accent 원형(또는 라운드 사각) 배경 + 흰색 SF 심볼 — 권한 프롬프트 스타일 아이콘.
+/// draw()에서 동적 색을 다시 평가하므로 다크/라이트 전환에 자동 대응한다.
+final class AccentBadge: NSView {
+    private let symbolName: String
+    private let pointSize: CGFloat
+    private let cornerRadius: CGFloat
+
+    init(symbolName: String, pointSize: CGFloat, size: CGFloat, cornerRadius: CGFloat) {
+        self.symbolName = symbolName
+        self.pointSize = pointSize
+        self.cornerRadius = cornerRadius
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        widthAnchor.constraint(equalToConstant: size).isActive = true
+        heightAnchor.constraint(equalToConstant: size).isActive = true
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        ctx.setFillColor(NSColor.controlAccentColor.cgColor)
+        ctx.addPath(NSBezierPath(roundedRect: bounds, xRadius: cornerRadius, yRadius: cornerRadius).cgPath)
+        ctx.fillPath()
+        if let icon = tintedSymbol(symbolName, pointSize: pointSize, weight: .medium, tint: .white) {
+            let s = icon.size
+            icon.draw(in: CGRect(x: (bounds.width - s.width) / 2, y: (bounds.height - s.height) / 2,
+                                 width: s.width, height: s.height))
+        }
+    }
+}
+
+/// 라운드 필 카드 (권한 행 배경) — quaternarySystemFill, 라운드 10
+final class RoundedFillCard: NSView {
+    override var isFlipped: Bool { true }
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.quaternarySystemFill.setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: 10, yRadius: 10).fill()
+    }
+}
+
+/// 첫 실행 권한 셋업 마법사 — Apple 권한 프롬프트 스타일:
+/// 상단 앱 아이콘+제목, 권한 2행 카드(아이콘 배지 + 제목/상태 + 버튼), 하단 팁과 "나중에" 버튼.
 public final class SetupWindowController: NSWindowController {
 
     private var screenStatus: NSTextField?
     private var axStatus: NSTextField?
-    private var screenCheckmark: NSTextField?
-    private var axCheckmark: NSTextField?
     private var doneButton: NSButton?
     private var timer: Timer?
 
     public var onCompleted: (() -> Void)?
 
     public init() {
-        let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 380),
+        let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 420),
                            styleMask: [.titled, .closable], backing: .buffered, defer: false)
         win.title = "SnapCap 초기 설정"
         win.isReleasedWhenClosed = false
@@ -27,84 +66,77 @@ public final class SetupWindowController: NSWindowController {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
     private func buildContent(in win: NSWindow) {
-        let content = NSView(frame: NSRect(x: 0, y: 0, width: 560, height: 380))
+        let content = FlippedView()
         win.contentView = content
 
-        let intro = NSTextField(wrappingLabelWithString: "SnapCap이 동작하려면 두 가지 권한이 필요합니다.\n각 항목의 버튼으로 권한을 허용해 주세요 — 이 창은 상태를 자동으로 갱신합니다.")
-        intro.frame = NSRect(x: 24, y: 320, width: 512, height: 44)
-        intro.font = NSFont.systemFont(ofSize: 13)
-        content.addSubview(intro)
+        // 헤더 — 앱 아이콘 64pt + 제목 bold 17 + 부제 13 secondary (중앙 정렬)
+        let appIcon = AccentBadge(symbolName: "camera.viewfinder", pointSize: 34, size: 64, cornerRadius: 14)
+        let title = NSTextField(labelWithString: "SnapCap 초기 설정")
+        title.font = NSFont.boldSystemFont(ofSize: 17)
+        title.alignment = .center
+        let subtitle = NSTextField(wrappingLabelWithString: "SnapCap이 동작하려면 두 가지 권한이 필요합니다.")
+        subtitle.font = NSFont.systemFont(ofSize: 13)
+        subtitle.textColor = .secondaryLabelColor
+        subtitle.alignment = .center
+        subtitle.preferredMaxLayoutWidth = 440
+        let header = NSStackView(views: [appIcon, title, subtitle])
+        header.orientation = .vertical
+        header.alignment = .centerX
+        header.spacing = 8
+        header.setCustomSpacing(4, after: title)
 
-        // 화면 녹화
-        let sTitle = NSTextField(labelWithString: "① 화면 녹화 (스크린 캡처)")
-        sTitle.font = NSFont.boldSystemFont(ofSize: 14)
-        sTitle.frame = NSRect(x: 24, y: 284, width: 400, height: 22)
-        content.addSubview(sTitle)
+        // 권한 2행 — 카드 스타일
+        let screenCard = makePermissionCard(symbolName: "camera.viewfinder",
+                                            title: "화면 녹화 (스크린 캡처)",
+                                            action: #selector(openScreenSettings))
+        let axCard = makePermissionCard(symbolName: "hand.raised",
+                                        title: "접근성 (보조기능)",
+                                        action: #selector(openAccessibilitySettings))
+        screenStatus = screenCard.status
+        axStatus = axCard.status
 
-        let sDesc = NSTextField(wrappingLabelWithString: "전체·영역·창·스크롤 캡처에 필요합니다.")
-        sDesc.frame = NSRect(x: 24, y: 248, width: 400, height: 36)
-        sDesc.font = NSFont.systemFont(ofSize: 12)
-        sDesc.textColor = .secondaryLabelColor
-        content.addSubview(sDesc)
-
-        let sCheck = NSTextField(labelWithString: "○")
-        sCheck.frame = NSRect(x: 24, y: 226, width: 24, height: 20)
-        content.addSubview(sCheck)
-        screenCheckmark = sCheck
-
-        let sStatus = NSTextField(labelWithString: "확인 중…")
-        sStatus.frame = NSRect(x: 52, y: 226, width: 280, height: 20)
-        sStatus.font = NSFont.systemFont(ofSize: 12)
-        content.addSubview(sStatus)
-        screenStatus = sStatus
-
-        let sBtn = NSButton(title: "권한 설정 열기", target: self, action: #selector(openScreenSettings))
-        sBtn.bezelStyle = .rounded
-        sBtn.frame = NSRect(x: 390, y: 222, width: 146, height: 28)
-        content.addSubview(sBtn)
-
-        // 접근성
-        let aTitle = NSTextField(labelWithString: "② 접근성 (보조기능)")
-        aTitle.font = NSFont.boldSystemFont(ofSize: 14)
-        aTitle.frame = NSRect(x: 24, y: 190, width: 400, height: 22)
-        content.addSubview(aTitle)
-
-        let aDesc = NSTextField(wrappingLabelWithString: "스크롤 캡처의 자동 스크롤 입력에만 필요합니다. (다른 기능은 불필요)")
-        aDesc.frame = NSRect(x: 24, y: 154, width: 400, height: 36)
-        aDesc.font = NSFont.systemFont(ofSize: 12)
-        aDesc.textColor = .secondaryLabelColor
-        content.addSubview(aDesc)
-
-        let aCheck = NSTextField(labelWithString: "○")
-        aCheck.frame = NSRect(x: 24, y: 132, width: 24, height: 20)
-        content.addSubview(aCheck)
-        axCheckmark = aCheck
-
-        let aStatus = NSTextField(labelWithString: "확인 중…")
-        aStatus.frame = NSRect(x: 52, y: 132, width: 280, height: 20)
-        aStatus.font = NSFont.systemFont(ofSize: 12)
-        content.addSubview(aStatus)
-        axStatus = aStatus
-
-        let aBtn = NSButton(title: "권한 설정 열기", target: self, action: #selector(openAccessibilitySettings))
-        aBtn.bezelStyle = .rounded
-        aBtn.frame = NSRect(x: 390, y: 128, width: 146, height: 28)
-        content.addSubview(aBtn)
-
-        // 안내
-        let tip = NSTextField(wrappingLabelWithString: "팁: 시스템 설정에서 권한을 켠 뒤에도 이 창이 미허용으로 보이면 ① SnapCap을 완전히 종료하고 다시 실행해 보세요. ② 목록에 SnapCap이 이미 켜져 있으면 꺼었다 다시 켜주세요. ③ 목록에 없으면 + 버튼으로 SnapCap.app을 직접 추가해 켜주세요. (앱을 갱신/재빌드하면 macOS가 다른 앱으로 인식해 권한을 다시 허용해야 할 수 있습니다)")
-        tip.frame = NSRect(x: 24, y: 76, width: 512, height: 46)
+        // 하단 팁
+        let tip = NSTextField(wrappingLabelWithString: "이 창은 권한 상태를 자동으로 갱신합니다. 허용 후에도 미허용으로 보이면 SnapCap을 종료했다 다시 실행하거나, 목록에서 껐다 다시 켜세요. 목록에 없으면 + 버튼으로 SnapCap.app을 추가하세요. (재빌드 시 재허용 필요)")
         tip.font = NSFont.systemFont(ofSize: 11)
-        tip.textColor = .tertiaryLabelColor
-        content.addSubview(tip)
+        tip.textColor = .secondaryLabelColor
+        tip.preferredMaxLayoutWidth = 512
 
-        // 완료
-        let done = NSButton(title: "완료", target: self, action: #selector(doneTapped))
+        // 하단 버튼 — 우측 정렬. 상태에 따라 "완료"(Return 기본 버튼) / "나중에" 전환.
+        let done = NSButton(title: "나중에", target: self, action: #selector(doneTapped))
         done.bezelStyle = .rounded
-        done.keyEquivalent = "\r"
-        done.frame = NSRect(x: 448, y: 16, width: 88, height: 32)
-        content.addSubview(done)
+        done.translatesAutoresizingMaskIntoConstraints = false
+        let footer = NSView()
+        footer.translatesAutoresizingMaskIntoConstraints = false
+        footer.addSubview(done)
+        NSLayoutConstraint.activate([
+            done.trailingAnchor.constraint(equalTo: footer.trailingAnchor),
+            done.topAnchor.constraint(equalTo: footer.topAnchor),
+            done.bottomAnchor.constraint(equalTo: footer.bottomAnchor),
+            footer.widthAnchor.constraint(equalToConstant: 512),
+        ])
         doneButton = done
+
+        let column = NSStackView(views: [header, screenCard.card, axCard.card, tip, footer])
+        column.orientation = .vertical
+        column.alignment = .centerX
+        column.spacing = 12
+        column.setCustomSpacing(8, after: screenCard.card)
+        column.setCustomSpacing(12, after: axCard.card)
+        column.setCustomSpacing(12, after: tip)
+        column.edgeInsets = NSEdgeInsets(top: 20, left: 24, bottom: 16, right: 24)
+        column.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(column)
+        NSLayoutConstraint.activate([
+            column.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            column.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            column.topAnchor.constraint(equalTo: content.topAnchor),
+            content.bottomAnchor.constraint(equalTo: column.bottomAnchor),
+        ])
+
+        // 560×420 고정 — 내용이 그보다 높으면 잘리지 않게 창만 키운다
+        let fit = column.fittingSize.height
+        let screenH = NSScreen.main?.visibleFrame.height ?? 900
+        win.setContentSize(NSSize(width: 560, height: min(max(420, fit), screenH - 120)))
 
         refreshStatus()
         timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
@@ -112,18 +144,61 @@ public final class SetupWindowController: NSWindowController {
         }
     }
 
+    /// 권한 카드 한 행 — [accent 배지 36 | 제목 13 semibold + 상태 12 | "시스템 설정 열기" 버튼]
+    private func makePermissionCard(symbolName: String, title: String,
+                                    action: Selector) -> (card: NSView, status: NSTextField) {
+        let card = RoundedFillCard()
+        card.translatesAutoresizingMaskIntoConstraints = false
+
+        let badge = AccentBadge(symbolName: symbolName, pointSize: 24, size: 36, cornerRadius: 18)
+        let titleLabel = NSTextField(labelWithString: title)
+        titleLabel.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+        let status = NSTextField(labelWithString: "확인 중…")
+        status.font = NSFont.systemFont(ofSize: 12)
+        status.textColor = .secondaryLabelColor
+
+        let textCol = NSStackView(views: [titleLabel, status])
+        textCol.orientation = .vertical
+        textCol.alignment = .leading
+        textCol.spacing = 2
+        // 남는 카드 폭을 흡수해 버튼이 카드 우측 끝에 안착하게 한다
+        textCol.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        let button = NSButton(title: "시스템 설정 열기", target: self, action: action)
+        button.bezelStyle = .rounded
+
+        let row = NSStackView(views: [badge, textCol, button])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.distribution = .fill          // 남는 폭을 텍스트 열(hugging low)이 흡수 → 버튼 우측 정렬
+        row.spacing = 12
+        row.edgeInsets = NSEdgeInsets(top: 12, left: 14, bottom: 12, right: 14)
+        row.translatesAutoresizingMaskIntoConstraints = false
+
+        card.addSubview(row)
+        NSLayoutConstraint.activate([
+            row.leadingAnchor.constraint(equalTo: card.leadingAnchor),
+            row.trailingAnchor.constraint(equalTo: card.trailingAnchor),
+            row.topAnchor.constraint(equalTo: card.topAnchor),
+            row.bottomAnchor.constraint(equalTo: card.bottomAnchor),
+            card.widthAnchor.constraint(equalToConstant: 512),
+        ])
+        return (card, status)
+    }
+
     private func refreshStatus() {
         let screen = Permissions.hasScreen
         let ax = Permissions.hasAccessibility
         screenStatus?.stringValue = screen ? "허용됨 ✓" : "미허용 — 캡처 기능이 동작하지 않습니다"
         screenStatus?.textColor = screen ? .systemGreen : .systemOrange
-        screenCheckmark?.stringValue = screen ? "✓" : "○"
-        screenCheckmark?.textColor = screen ? .systemGreen : .secondaryLabelColor
         axStatus?.stringValue = ax ? "허용됨 ✓" : "미허용 — 스크롤 캡처만 제한됩니다"
-        axStatus?.textColor = ax ? .systemGreen : .secondaryLabelColor
-        axCheckmark?.stringValue = ax ? "✓" : "○"
-        axCheckmark?.textColor = ax ? .systemGreen : .secondaryLabelColor
-        doneButton?.title = (screen && ax) ? "완료 ✓" : "나중에"
+        axStatus?.textColor = ax ? .systemGreen : .systemOrange
+        // Return 키는 상태에 따라 — 모두 허용되었을 때만 "완료"가 기본 버튼이 된다
+        if let done = doneButton {
+            let ok = screen && ax
+            done.title = ok ? "완료" : "나중에"
+            done.keyEquivalent = ok ? "\r" : ""
+        }
     }
 
     @objc private func openScreenSettings() {

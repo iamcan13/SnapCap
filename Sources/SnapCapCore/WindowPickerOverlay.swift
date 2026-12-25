@@ -118,15 +118,19 @@ final class WindowPickerView: NSView {
         ctx.fill(local)
         ctx.setBlendMode(.normal)
 
+        // 강조 — 2pt systemBlue 라운드 8 + 흰 1pt 내곽 (Apple 톤의 얇은 이중 스트로크)
         ctx.setStrokeColor(NSColor.systemBlue.cgColor)
-        ctx.setLineWidth(3)
-        ctx.stroke(local.insetBy(dx: 1.5, dy: 1.5))
+        ctx.setLineWidth(2)
+        ctx.addPath(NSBezierPath(roundedRect: local.insetBy(dx: 1, dy: 1), xRadius: 8, yRadius: 8).cgPath)
+        ctx.strokePath()
         ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.9).cgColor)
         ctx.setLineWidth(1)
-        ctx.stroke(local.insetBy(dx: 4.5, dy: 4.5))
+        ctx.addPath(NSBezierPath(roundedRect: local.insetBy(dx: 2.5, dy: 2.5), xRadius: 6, yRadius: 6).cgPath)
+        ctx.strokePath()
 
+        // 창 이름 라벨 — systemBlue 캡슐(라운드 6) + 흰 텍스트
         let label = (hl.name.map { "\(hl.ownerName) — \($0)" } ?? hl.ownerName) as NSString
-        let font = NSFont.systemFont(ofSize: 13, weight: .medium)
+        let font = NSFont.systemFont(ofSize: 12, weight: .semibold)
         let attrs: [NSAttributedString.Key: Any] = [
             .font: font, .foregroundColor: NSColor.white,
         ]

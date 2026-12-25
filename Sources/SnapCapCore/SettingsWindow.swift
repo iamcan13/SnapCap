@@ -18,6 +18,8 @@ final class KeyCaptureView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        ctx.saveGState()
+        ctx.clip(to: bounds)   // 힌트 텍스트가 옆 행으로 넘치지 않게 bounds로 잘라낸다
         let box = bounds.insetBy(dx: 1.5, dy: 1.5)
         let path = NSBezierPath(roundedRect: box, xRadius: 6, yRadius: 6)
         ctx.addPath(path.cgPath)
@@ -30,15 +32,17 @@ final class KeyCaptureView: NSView {
         ctx.addPath(path.cgPath)
         ctx.strokePath()
 
-        let text = capturing ? "키를 누르세요… (⌘/⌥/⌃ 조합, Esc 취소, Delete 해제)" : displayText
+        let text = capturing ? "키를 누르세요…" : displayText
         let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedSystemFont(ofSize: 12, weight: .medium),
+            .font: capturing ? NSFont.systemFont(ofSize: 12)
+                             : NSFont.monospacedSystemFont(ofSize: 12, weight: .medium),
             .foregroundColor: capturing ? NSColor.secondaryLabelColor : NSColor.labelColor,
         ]
         let s = text as NSString
         let size = s.size(withAttributes: attrs)
         s.draw(at: CGPoint(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2),
                withAttributes: attrs)
+        ctx.restoreGState()
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -140,7 +144,7 @@ public final class SettingsWindowController: NSWindowController {
     public var onSettingsChanged: (() -> Void)?
 
     public init() {
-        let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 640),
+        let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 640),
                            styleMask: [.titled, .closable], backing: .buffered, defer: false)
         win.title = "SnapCap 설정"
         win.isReleasedWhenClosed = false
@@ -157,36 +161,61 @@ public final class SettingsWindowController: NSWindowController {
         window?.makeKeyAndOrderFront(nil)
     }
 
+    /// 시스템 설정.app 폼 스타일 — NSStackView+autolayout:
+    /// 라벨 우측 정렬 140pt 열 + 컨트롤 열, 행 간격 10, 좌우 마진 24, 헤더 위 20/아래 8.
+    /// 높이는 내용에 맞게 정하고, 화면보다 길어지면 스크롤로 대응한다.
     private func buildContent(in win: NSWindow) {
-        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 520, height: 640))
+        let formWidth: CGFloat = 560
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: formWidth, height: 640))
         scroll.hasVerticalScroller = true
         scroll.borderType = .noBorder
-        let content = FlippedView(frame: NSRect(x: 0, y: 0, width: 520, height: 660))
-        content.autoresizingMask = [.width]
+        let content = FlippedView()
         scroll.documentView = content
         win.contentView = scroll
+        content.translatesAutoresizingMaskIntoConstraints = false
 
-        var y: CGFloat = 20
-        let margin: CGFloat = 24
-        let labelW: CGFloat = 150
-        let fieldW: CGFloat = 140
+        let column = NSStackView()
+        column.orientation = .vertical
+        column.alignment = .leading
+        column.spacing = 10
+        column.edgeInsets = NSEdgeInsets(top: 24, left: 24, bottom: 24, right: 24)
+        column.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(column)
+        NSLayoutConstraint.activate([
+            content.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
+            content.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
+            content.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
+            column.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            column.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            column.topAnchor.constraint(equalTo: content.topAnchor),
+            content.bottomAnchor.constraint(equalTo: column.bottomAnchor),
+        ])
+
+        var lastView: NSView?
 
         func addSectionTitle(_ text: String) {
+            if let prev = lastView { column.setCustomSpacing(20, after: prev) }   // 헤더 위 20
             let t = NSTextField(labelWithString: text)
-            t.font = NSFont.boldSystemFont(ofSize: 14)
-            t.frame = NSRect(x: margin, y: y, width: 400, height: 22)
-            content.addSubview(t)
-            y += 32
+            t.font = NSFont.boldSystemFont(ofSize: 13)
+            column.addArrangedSubview(t)
+            column.setCustomSpacing(8, after: t)                                  // 헤더 아래 8
+            lastView = t
         }
 
-        func addRow(label: String, view: NSView, height: CGFloat = 26) {
+        func addRow(label: String, control: NSView, controlWidth: CGFloat? = nil, controlHeight: CGFloat? = nil) {
             let l = NSTextField(labelWithString: label)
             l.font = NSFont.systemFont(ofSize: 13)
-            l.frame = NSRect(x: margin, y: y + 2, width: labelW, height: 18)
-            view.frame = NSRect(x: margin + labelW, y: y, width: fieldW, height: height)
-            content.addSubview(l)
-            content.addSubview(view)
-            y += height + 8
+            l.alignment = .right
+            l.setContentCompressionResistancePriority(.required, for: .horizontal)
+            l.widthAnchor.constraint(equalToConstant: 140).isActive = true
+            if let w = controlWidth { control.widthAnchor.constraint(equalToConstant: w).isActive = true }
+            if let h = controlHeight { control.heightAnchor.constraint(equalToConstant: h).isActive = true }
+            let row = NSStackView(views: [l, control])
+            row.orientation = .horizontal
+            row.spacing = 12
+            row.alignment = .centerY
+            column.addArrangedSubview(row)
+            lastView = row
         }
 
         // MARK: 글로벌 단축키
@@ -194,6 +223,7 @@ public final class SettingsWindowController: NSWindowController {
         let s = SettingsManager.shared.settings
         for (id, title) in globalTitles {
             let field = KeyCaptureView()
+            field.toolTip = "클릭 후 키 입력 — ⌘/⌥/⌃ 조합, Esc 취소, Delete로 해제"
             let binding = s.globalHotKeys[id] ?? SnapCapSettings.default().globalHotKeys[id]!
             field.setDisplay(binding.display)
             field.onCapture = { [weak self] kc, mods in
@@ -203,16 +233,8 @@ public final class SettingsWindowController: NSWindowController {
                 self?.clearGlobalKey(id: id)
             }
             globalFields[id] = field
-            addRow(label: title, view: field, height: 28)
+            addRow(label: title, control: field, controlWidth: 150, controlHeight: 28)
         }
-
-        y += 8
-        let resetBtn = NSButton(title: "기본값으로 초기화", target: self, action: #selector(resetHotKeys))
-        resetBtn.bezelStyle = .rounded
-        resetBtn.controlSize = .small
-        resetBtn.frame = NSRect(x: margin + labelW, y: y, width: 140, height: 24)
-        content.addSubview(resetBtn)
-        y += 42
 
         // MARK: 에디터 도구 키
         addSectionTitle("에디터 도구 단축키 (단일 글자, 빈 값 = 해제)")
@@ -221,50 +243,74 @@ public final class SettingsWindowController: NSWindowController {
             field.isBordered = true
             field.isBezeled = true
             field.bezelStyle = .roundedBezel
+            field.controlSize = .small
             field.alignment = .center
-            field.font = NSFont.monospacedSystemFont(ofSize: 13, weight: .semibold)
+            field.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .semibold)
             field.stringValue = s.editorKeys[tool.rawValue] ?? ""
             field.tag = EditorTool.allCases.firstIndex(of: tool) ?? 0
             field.delegate = self
             editorFields[tool.rawValue] = field
-            addRow(label: tool.label, view: field, height: 24)
+            addRow(label: tool.label, control: field, controlWidth: 64, controlHeight: 24)
         }
-
-        y += 12
 
         // MARK: 편집 기본값
         addSectionTitle("편집 기본값")
         let d = s.editorDefaults
 
-        // 슬라이더 + 우측 monospacedDigit 값 라벨. 도구 팔레트와 IntensityRange 상수를 공유해
+        // small 슬라이더 + 우측 monospacedDigit 값 라벨. 도구 팔레트와 IntensityRange 상수를 공유해
         // 설정 저장값이 팔레트 슬라이더 범위 밖에 놓이는 불일치를 막는다.
         func addSliderRow(label: String, id: String, value: Double, range: ClosedRange<Double>) {
             let sl = ValueSlider(value: value, minValue: range.lowerBound, maxValue: range.upperBound,
                                  identifier: id, target: self, action: #selector(defaultChanged))
+            sl.controlSize = .small
             sl.onEditEnd = { [weak self] in self?.defaultValueEditEnded() }
             let vl = NSTextField(labelWithString: "\(Int(value))")
             vl.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
             vl.textColor = .secondaryLabelColor
             vl.alignment = .right
-            vl.frame = NSRect(x: margin + labelW + fieldW + 12, y: y + 3, width: 42, height: 18)
+            vl.setContentCompressionResistancePriority(.required, for: .horizontal)
             defaultValueLabels[id] = vl
-            addRow(label: label, view: sl, height: 24)
-            content.addSubview(vl)
+            let control = NSStackView(views: [sl, vl])
+            control.orientation = .horizontal
+            control.spacing = 8
+            control.alignment = .centerY
+            sl.widthAnchor.constraint(equalToConstant: 180).isActive = true
+            addRow(label: label, control: control)
         }
         addSliderRow(label: "선 굵기", id: "stroke", value: d.strokeWidth, range: 1.0...16.0)
         addSliderRow(label: "글자 크기", id: "font", value: d.fontSize, range: 10.0...48.0)
         addSliderRow(label: "블러 반경(진짜 블러)", id: "blur", value: Double(d.blurRadius), range: IntensityRange.blur)
         addSliderRow(label: "모자이크 셀", id: "pixel", value: Double(d.pixelateCell), range: IntensityRange.cell)
 
-        y += 6
+        // MARK: 닫기 동작
         let check = NSButton(checkboxWithTitle: "편집기 닫을 때 클립보드로 자동 복사", target: self, action: #selector(copyOnCloseToggled(_:)))
         check.state = s.copyOnClose ? .on : .off
-        check.frame = NSRect(x: margin, y: y, width: 400, height: 22)
-        content.addSubview(check)
-        copyOnCloseCheck = check
-        y += 40
+        column.addArrangedSubview(check)
+        if let prev = lastView { column.setCustomSpacing(16, after: prev) }
+        lastView = check
 
-        content.frame = NSRect(x: 0, y: 0, width: 520, height: y + 10)
+        // MARK: 최하단 — 구분선 + 기본값 초기화
+        let sep = NSBox()
+        sep.boxType = .separator
+        sep.widthAnchor.constraint(equalToConstant: formWidth - 48).isActive = true
+        column.addArrangedSubview(sep)
+        column.setCustomSpacing(16, after: sep)
+        lastView = sep
+
+        let resetBtn = NSButton(title: "기본값으로 초기화", target: self, action: #selector(resetHotKeys))
+        resetBtn.bezelStyle = .rounded
+        let spacer = NSView()
+        spacer.widthAnchor.constraint(equalToConstant: 140).isActive = true
+        let btnRow = NSStackView(views: [spacer, resetBtn])
+        btnRow.orientation = .horizontal
+        btnRow.spacing = 12
+        column.addArrangedSubview(btnRow)
+        lastView = btnRow
+
+        // 창 높이 = 내용 높이 (화면보다 크면 스크롤)
+        let fitHeight = column.fittingSize.height
+        let screenH = NSScreen.main?.visibleFrame.height ?? 900
+        win.setContentSize(NSSize(width: formWidth, height: min(max(420, fitHeight), screenH - 120)))
     }
 
     // MARK: 변경 처리

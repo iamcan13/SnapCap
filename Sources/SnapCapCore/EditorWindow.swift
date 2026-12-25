@@ -75,33 +75,29 @@ final class PaletteBackgroundView: NSView {
     override var isFlipped: Bool { true }
     override var mouseDownCanMoveWindow: Bool { true }
 
-    private let effect: NSVisualEffectView
-
-    init() {
-        effect = NSVisualEffectView()
-        super.init(frame: .zero)
+    /// Apple 마크업 HUD 관례: 시스템 모드와 무관하게 항상 어두운 반투명 패널
+    override init(frame: NSRect) {
+        super.init(frame: frame)
         wantsLayer = true
-        layer?.cornerRadius = 14
+        layer?.cornerRadius = 16
         layer?.masksToBounds = true
-        effect.material = .hudWindow
-        effect.blendingMode = .behindWindow
-        effect.state = .active
-        effect.wantsLayer = true
-        effect.layer?.cornerRadius = 14
-        effect.layer?.masksToBounds = true
-        effect.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(effect)
-        NSLayoutConstraint.activate([
-            effect.leadingAnchor.constraint(equalTo: leadingAnchor),
-            effect.trailingAnchor.constraint(equalTo: trailingAnchor),
-            effect.topAnchor.constraint(equalTo: topAnchor),
-            effect.bottomAnchor.constraint(equalTo: bottomAnchor),
-        ])
         layer?.borderWidth = 1
-        layer?.borderColor = NSColor(white: 1, alpha: 0.12).cgColor
+        layer?.borderColor = NSColor(white: 1, alpha: 0.14).cgColor
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 16, yRadius: 16)
+        ctx.setFillColor(NSColor(white: 0.09, alpha: 0.96).cgColor)
+        ctx.addPath(path.cgPath)
+        ctx.fillPath()
+        ctx.setStrokeColor(NSColor(white: 1, alpha: 0.14).cgColor)
+        ctx.setLineWidth(1)
+        ctx.addPath(path.cgPath)
+        ctx.strokePath()
+    }
 }
 
 /// 캡처 결과 편집기 — 캔버스 + 플로팅 도구 팔레트
@@ -204,13 +200,15 @@ public final class EditorWindowController: NSWindowController {
         let maxW = screen.width - 120, maxH = screen.height - 140
         let scale = min(1, maxW / ls.width, maxH / ls.height)
         let frame = NSRect(x: 0, y: 0,
-                           width: max(420, ls.width * scale),
+                           width: max(480, ls.width * scale),
                            height: max(320, ls.height * scale))
 
         let win = NSWindow(contentRect: frame, styleMask: [.titled, .closable, .miniaturizable, .resizable],
                            backing: .buffered, defer: false)
         win.title = "SnapCap 편집기"
         win.isReleasedWhenClosed = false
+        win.backgroundColor = .windowBackgroundColor   // 시스템 창 배경 — 다크/라이트 자동 대응
+        win.contentMinSize = NSSize(width: 480, height: 320)
 
         let content = NSView(frame: NSRect(origin: .zero, size: frame.size))
         win.contentView = content
@@ -231,17 +229,22 @@ public final class EditorWindowController: NSWindowController {
     private func buildPalette(for win: NSWindow) {
         // 2줄 레이아웃: 1줄(도구+선택+undo/redo+복사/저장), 2줄(색상+슬라이더+상태).
         // 이전 1줄 구성은 실제 폭 ~1,030pt로 660pt 팔레트를 초과해 우측 요소(복사/저장)가 클립됐다.
-        let spacing: CGFloat = 5
-        let inset: CGFloat = 12
-        let rowHeight: CGFloat = 40
-        let rowGap: CGFloat = 8
-        var row1Fixed: CGFloat = 0
-        var row1Count = 0
-        var row2Fixed: CGFloat = 0
-        var row2Count = 0
-        func add(_ row: NSStackView, _ v: NSView, fixed: CGFloat, isRow1: Bool) {
+        let spacing: CGFloat = 2          // 도구 간격 2
+        let sepBreath: CGFloat = 6        // 그룹 구분선 뒤 호흡
+        let insetX: CGFloat = 12          // 내부 패딩 좌우 12
+        let insetY: CGFloat = 10          // 내부 패딩 상하 10
+        let toolRowH: CGFloat = 36
+        let metaRowH: CGFloat = 28
+        let rowGap: CGFloat = 4
+        var rowWidths: [[CGFloat]] = [[], []]
+        var sepCounts: [Int] = [0, 0]
+        func add(_ row: NSStackView, _ v: NSView, fixed: CGFloat, isRow1: Bool, isSeparator: Bool = false) {
             row.addArrangedSubview(v)
-            if isRow1 { row1Fixed += fixed; row1Count += 1 } else { row2Fixed += fixed; row2Count += 1 }
+            if isSeparator {
+                row.setCustomSpacing(sepBreath, after: v)
+                sepCounts[isRow1 ? 0 : 1] += 1
+            }
+            rowWidths[isRow1 ? 0 : 1].append(fixed)
         }
 
         let row1 = NSStackView()
@@ -258,63 +261,56 @@ public final class EditorWindowController: NSWindowController {
         // 1줄: 도구 (모자이크 제외 — 블러는 진짜 부드러운 블러 하나)
         for tool in EditorTool.uiTools where tool != .select {
             let b = ToolButton(tool: tool)
-            b.image = NSImage(systemSymbolName: tool.symbol, accessibilityDescription: tool.label)
-            b.contentTintColor = NSColor.white
-            b.imagePosition = .imageOnly
             b.toolTip = tool.keyMapTooltip(SettingsManager.shared.settings.editorKeys[tool.rawValue])
             b.keyLabel = keyMap[tool] ?? ""
             b.target = self
             b.action = #selector(toolTapped(_:))
-            b.widthAnchor.constraint(equalToConstant: 34).isActive = true
-            b.heightAnchor.constraint(equalToConstant: rowHeight).isActive = true
+            b.widthAnchor.constraint(equalToConstant: 32).isActive = true
+            b.heightAnchor.constraint(equalToConstant: toolRowH).isActive = true
             toolButtons.append(b)
-            add(row1, b, fixed: 34, isRow1: true)
+            add(row1, b, fixed: 32, isRow1: true)
         }
-        add(row1, makeSeparator(), fixed: 1, isRow1: true)
+        add(row1, makeSeparator(height: 28), fixed: 1, isRow1: true, isSeparator: true)
 
         // 선택 도구
         let sel = ToolButton(tool: .select)
-        sel.image = NSImage(systemSymbolName: EditorTool.select.symbol, accessibilityDescription: "선택")
-        sel.contentTintColor = NSColor.white
-        sel.imagePosition = .imageOnly
         sel.toolTip = "선택/이동"
         sel.keyLabel = keyMap[.select] ?? ""
         sel.target = self
         sel.action = #selector(toolTapped(_:))
-        sel.widthAnchor.constraint(equalToConstant: 34).isActive = true
-        sel.heightAnchor.constraint(equalToConstant: rowHeight).isActive = true
+        sel.widthAnchor.constraint(equalToConstant: 32).isActive = true
+        sel.heightAnchor.constraint(equalToConstant: toolRowH).isActive = true
         toolButtons.append(sel)
-        add(row1, sel, fixed: 34, isRow1: true)
-        add(row1, makeSeparator(), fixed: 1, isRow1: true)
+        add(row1, sel, fixed: 32, isRow1: true)
+        add(row1, makeSeparator(height: 28), fixed: 1, isRow1: true, isSeparator: true)
 
-        // undo/redo — 폭·높이를 고정해 들쭉날쭉 제거
-        undoButton.bezelStyle = .shadowlessSquare
-        undoButton.contentTintColor = NSColor.white
-        undoButton.imagePosition = .imageOnly
+        // undo/redo — 도구 셀과 같은 보더리스 아이콘 버튼 (시스템 툴바 톤)
+        undoButton.isBordered = false
+        undoButton.contentTintColor = NSColor.white.withAlphaComponent(0.6)
+        undoButton.toolTip = "실행 취소"
         undoButton.target = self
         undoButton.action = #selector(undoTapped)
         undoButton.widthAnchor.constraint(equalToConstant: 30).isActive = true
-        undoButton.heightAnchor.constraint(equalToConstant: rowHeight).isActive = true
+        undoButton.heightAnchor.constraint(equalToConstant: toolRowH).isActive = true
         add(row1, undoButton, fixed: 30, isRow1: true)
-        redoButton.bezelStyle = .shadowlessSquare
-        redoButton.contentTintColor = NSColor.white
-        redoButton.imagePosition = .imageOnly
+        redoButton.isBordered = false
+        redoButton.contentTintColor = NSColor.white.withAlphaComponent(0.6)
+        redoButton.toolTip = "다시 실행"
         redoButton.target = self
         redoButton.action = #selector(redoTapped)
         redoButton.widthAnchor.constraint(equalToConstant: 30).isActive = true
-        redoButton.heightAnchor.constraint(equalToConstant: rowHeight).isActive = true
+        redoButton.heightAnchor.constraint(equalToConstant: toolRowH).isActive = true
         add(row1, redoButton, fixed: 30, isRow1: true)
-        add(row1, makeSeparator(), fixed: 1, isRow1: true)
+        add(row1, makeSeparator(height: 28), fixed: 1, isRow1: true, isSeparator: true)
 
         // 복사 + 저장 (PNG·JPEG를 하나의 저장 버튼 팝업 메뉴로 통합 — 1줄 폭 절약)
-        copyButton.bezelStyle = .shadowlessSquare
-        copyButton.contentTintColor = NSColor.white
-        copyButton.imagePosition = .imageOnly
+        copyButton.isBordered = false
+        copyButton.contentTintColor = NSColor.white.withAlphaComponent(0.8)
         copyButton.toolTip = "클립보드로 복사"
         copyButton.target = self
         copyButton.action = #selector(copyTapped)
         copyButton.widthAnchor.constraint(equalToConstant: 30).isActive = true
-        copyButton.heightAnchor.constraint(equalToConstant: rowHeight).isActive = true
+        copyButton.heightAnchor.constraint(equalToConstant: toolRowH).isActive = true
         add(row1, copyButton, fixed: 30, isRow1: true)
 
         let menu = NSMenu()
@@ -325,14 +321,13 @@ public final class EditorWindowController: NSWindowController {
         jpgItem.target = self
         menu.addItem(jpgItem)
         saveMenu = menu
-        saveButton.bezelStyle = .shadowlessSquare
-        saveButton.contentTintColor = NSColor.white
-        saveButton.imagePosition = .imageOnly
+        saveButton.isBordered = false
+        saveButton.contentTintColor = NSColor.white.withAlphaComponent(0.8)
         saveButton.toolTip = "이미지로 저장 (PNG/JPEG)"
         saveButton.target = self
         saveButton.action = #selector(saveTapped(_:))
         saveButton.widthAnchor.constraint(equalToConstant: 30).isActive = true
-        saveButton.heightAnchor.constraint(equalToConstant: rowHeight).isActive = true
+        saveButton.heightAnchor.constraint(equalToConstant: toolRowH).isActive = true
         add(row1, saveButton, fixed: 30, isRow1: true)
 
         // 2줄: 색상 스와치 + 컬러웰 + 슬라이더 + 상태 표시
@@ -340,10 +335,10 @@ public final class EditorWindowController: NSWindowController {
             let sw = ColorSwatchButton(color: c)
             sw.target = self
             sw.action = #selector(colorTapped(_:))
-            sw.widthAnchor.constraint(equalToConstant: 18).isActive = true
-            sw.heightAnchor.constraint(equalToConstant: 18).isActive = true
+            sw.widthAnchor.constraint(equalToConstant: 20).isActive = true
+            sw.heightAnchor.constraint(equalToConstant: 20).isActive = true
             swatches.append(sw)
-            add(row2, sw, fixed: 18, isRow1: false)
+            add(row2, sw, fixed: 20, isRow1: false)
         }
         let well = NSColorWell()
         if #available(macOS 13.0, *) { well.colorWellStyle = .minimal }   // HUD 톤 정합
@@ -352,34 +347,40 @@ public final class EditorWindowController: NSWindowController {
         well.widthAnchor.constraint(equalToConstant: 24).isActive = true
         well.heightAnchor.constraint(equalToConstant: 24).isActive = true
         add(row2, well, fixed: 24, isRow1: false)
-        add(row2, makeSeparator(), fixed: 1, isRow1: false)
+        add(row2, makeSeparator(height: 20), fixed: 1, isRow1: false, isSeparator: true)
 
         // 폭을 고정 + 등폭 글꼴로 도구 전환 시 라벨 폭 변동(좌우 흔들림) 제거
-        let label = NSTextField(labelWithString: "선 굵기")
-        label.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
-        label.textColor = .secondaryLabelColor
+        let label = NSTextField(labelWithString: "")
+        label.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        label.textColor = NSColor.white.withAlphaComponent(0.6)
         label.alignment = .right
-        label.widthAnchor.constraint(equalToConstant: 88).isActive = true
+        label.widthAnchor.constraint(equalToConstant: 76).isActive = true
         sliderLabel = label
-        add(row2, label, fixed: 88, isRow1: false)
+        add(row2, label, fixed: 76, isRow1: false)
         let sl = NSSlider(value: 3, minValue: 1, maxValue: 40, target: self, action: #selector(sliderChanged(_:)))
         sl.controlSize = .small
-        sl.widthAnchor.constraint(equalToConstant: 110).isActive = true
+        sl.widthAnchor.constraint(equalToConstant: 120).isActive = true
         slider = sl
-        add(row2, sl, fixed: 110, isRow1: false)
+        add(row2, sl, fixed: 120, isRow1: false)
 
         statusBar.stringValue = ""
-        statusBar.font = NSFont.systemFont(ofSize: 10)
-        statusBar.textColor = .secondaryLabelColor
+        statusBar.font = NSFont.systemFont(ofSize: 11)
+        statusBar.textColor = NSColor.white.withAlphaComponent(0.6)
+        statusBar.alignment = .right
         statusBar.lineBreakMode = .byTruncatingTail
+        // 남는 폭을 흡수해 자연스럽게 우측 정렬
+        statusBar.setContentHuggingPriority(.defaultLow, for: .horizontal)
         statusBar.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         add(row2, statusBar, fixed: 0, isRow1: false)
 
-        // 폭 보장: sum(고정폭) + 간격 + insets ≤ 팔레트 폭 — 계산이 넘으면 팔레트를 키운다
-        let required1 = inset * 2 + row1Fixed + spacing * CGFloat(max(0, row1Count - 1))
-        let required2 = inset * 2 + row2Fixed + spacing * CGFloat(max(0, row2Count - 1))
-        let paletteSize = NSSize(width: max(660, required1.rounded(.up), required2.rounded(.up)),
-                                 height: inset * 2 + rowHeight * 2 + rowGap)
+        // 팔레트 폭 = 내용 합산 + 패딩으로 자동 계산
+        func requiredWidth(_ idx: Int) -> CGFloat {
+            let fixed = rowWidths[idx].reduce(0, +)
+            let n = rowWidths[idx].count
+            return insetX * 2 + fixed + spacing * CGFloat(max(0, n - 1)) + sepBreath * CGFloat(sepCounts[idx])
+        }
+        let paletteSize = NSSize(width: max(requiredWidth(0), requiredWidth(1)).rounded(.up),
+                                 height: insetY * 2 + toolRowH + rowGap + metaRowH)
 
         // 편집기 윈도우 우상단 위쪽에 초기 배치
         var origin = win.frame.origin
@@ -390,8 +391,7 @@ public final class EditorWindowController: NSWindowController {
         origin.y = max(vis.minY + 8, min(origin.y, vis.maxY - paletteSize.height - 8))
 
         let p = FloatingPalette(contentRect: NSRect(origin: origin, size: paletteSize))
-        let root = PaletteBackgroundView()
-        root.frame = NSRect(origin: .zero, size: paletteSize)
+        let root = PaletteBackgroundView(frame: NSRect(origin: .zero, size: paletteSize))
         p.contentView = root
         paletteRoot = root
         palette = p
@@ -404,30 +404,42 @@ public final class EditorWindowController: NSWindowController {
         column.orientation = .vertical
         column.spacing = rowGap
         column.alignment = .leading
-        column.edgeInsets = NSEdgeInsets(top: inset, left: inset, bottom: inset, right: inset)
+        column.edgeInsets = NSEdgeInsets(top: insetY, left: insetX, bottom: insetY, right: insetX)
         column.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(column)
         NSLayoutConstraint.activate([
             column.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            column.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             column.topAnchor.constraint(equalTo: root.topAnchor),
             column.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            // 2줄을 팔레트 폭까지 늘려 상태 표시가 우측에 안착하게 한다.
+            // 상수는 column.edgeInsets의 12와 같아야 한다 — required 핀을 0으로 두면
+            // NSStackView의 자체 leading 정렬 제약(999)이 조용히 깨져 좌측 여백이 사라지고
+            // 1줄과 2줄의 좌측 기준이 어긋난다.
+            row2.leadingAnchor.constraint(equalTo: column.leadingAnchor, constant: insetX),
+            row2.trailingAnchor.constraint(equalTo: column.trailingAnchor, constant: -insetX),
+            // NSStackView는 낮은 hugging으로도 뷰를 늘려주지 않으므로(잔여 폭은 trailing에 그대로 남음)
+            // 상태 표시 trailing을 명시 핀해 우측 정렬 + 남는 폭 흡수를 보장한다.
+            statusBar.trailingAnchor.constraint(equalTo: row2.trailingAnchor),
         ])
-        row1.heightAnchor.constraint(equalToConstant: rowHeight).isActive = true
-        row2.heightAnchor.constraint(equalToConstant: rowHeight).isActive = true
+        row1.heightAnchor.constraint(equalToConstant: toolRowH).isActive = true
+        row2.heightAnchor.constraint(equalToConstant: metaRowH).isActive = true
 
         selectTool(canvas.tool)
         refreshSlider(canvas.tool)
         applyPaletteSelection()
     }
 
-    private func makeSeparator() -> NSView {
+    private func makeSeparator(height: CGFloat) -> NSView {
         let v = NSView()
         v.wantsLayer = true
-        v.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.14).cgColor
+        // 팔레트는 vibrantDark 고정(HUD는 항상 어두움). 동적 separatorColor는 생성 시점의
+        // cgColor로 얼어 라이트 모드에서 어두운 색이 되어 어두운 HUD에 안 보인다 — 흰 고정 알파 사용.
+        v.layer?.backgroundColor = NSColor(white: 1, alpha: 0.14).cgColor
         v.layer?.cornerRadius = 0.5
         v.translatesAutoresizingMaskIntoConstraints = false
         v.widthAnchor.constraint(equalToConstant: 1).isActive = true
-        v.heightAnchor.constraint(equalToConstant: 30).isActive = true
+        v.heightAnchor.constraint(equalToConstant: height).isActive = true
         return v
     }
 
@@ -438,9 +450,7 @@ public final class EditorWindowController: NSWindowController {
             swatches[canvas.colorIndex].needsDisplay = true
         }
         for b in toolButtons {
-            let active = b.tool == canvas.tool
-            b.activeBackground = active ? NSColor.controlAccentColor.withAlphaComponent(0.35) : nil
-            b.contentTintColor = active ? NSColor.white : NSColor.white.withAlphaComponent(0.72)
+            b.activeBackground = b.tool == canvas.tool ? NSColor.controlAccentColor : nil
         }
         refreshSlider(canvas.tool)
         refreshButtons()
@@ -455,9 +465,7 @@ public final class EditorWindowController: NSWindowController {
     private func selectTool(_ tool: EditorTool) {
         canvas.tool = tool
         for b in toolButtons {
-            let active = b.tool == tool
-            b.activeBackground = active ? NSColor.controlAccentColor.withAlphaComponent(0.35) : nil
-            b.contentTintColor = active ? NSColor.white : NSColor.white.withAlphaComponent(0.72)
+            b.activeBackground = b.tool == tool ? NSColor.controlAccentColor : nil
         }
     }
 
@@ -519,6 +527,9 @@ public final class EditorWindowController: NSWindowController {
     private func refreshButtons() {
         undoButton.isEnabled = canvas.canUndo
         redoButton.isEnabled = canvas.canRedo
+        // 보더리스 아이콘 버튼 — 비활성 상태를 시스템 툴바처럼 흐리게
+        undoButton.contentTintColor = canvas.canUndo ? NSColor.white.withAlphaComponent(0.6) : NSColor.white.withAlphaComponent(0.2)
+        redoButton.contentTintColor = canvas.canRedo ? NSColor.white.withAlphaComponent(0.6) : NSColor.white.withAlphaComponent(0.2)
     }
 
     @objc private func copyTapped() {
@@ -567,66 +578,128 @@ private extension Double {
 
 // MARK: - 헬퍼 뷰들
 
+/// 도구 셀 — Screenshot.app 마크업 툴바 항목 톤.
+/// 32×36 셀: 아이콘 15pt(medium) 중앙 상단, 키 글자 8pt monospaced 하단.
+/// 선택 배경은 controlAccentColor 알파 1.0 라운드 8 (시스템 segmented 선택과 동일한 느낌).
 final class ToolButton: NSButton {
     let tool: EditorTool
     var keyLabel = "" { didSet { needsDisplay = true } }
     /// 선택 상태 배경 (selectTool에서 설정)
     var activeBackground: NSColor? { didSet { needsDisplay = true } }
 
+    private let baseIcon: NSImage?
+    private var pressed = false
+    private var tintedIcon: NSImage?
+    private var tintedFor: NSColor?
+
     init(tool: EditorTool) {
         self.tool = tool
+        baseIcon = NSImage(systemSymbolName: tool.symbol, accessibilityDescription: tool.label)?
+            .withSymbolConfiguration(.init(pointSize: 15, weight: .medium))
         super.init(frame: .zero)
         isBordered = false
+        setAccessibilityLabel(tool.label)
     }
     required init?(coder: NSCoder) { fatalError() }
 
+    override func mouseDown(with event: NSEvent) {
+        pressed = true
+        needsDisplay = true
+        super.mouseDown(with: event)   // 시스템 트래킹 — 마우스 업에서 액션
+        pressed = false
+        needsDisplay = true
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        // 선택 배경 (라운드)
-        if let bg = activeBackground {
-            let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 3, dy: 3), xRadius: 8, yRadius: 8)
-            ctx.setFillColor(bg.cgColor)
-            ctx.addPath(path.cgPath)
+        let cell = bounds.insetBy(dx: 2, dy: 2)
+        let shape = NSBezierPath(roundedRect: cell, xRadius: 8, yRadius: 8).cgPath
+        if activeBackground != nil {
+            ctx.setFillColor(NSColor.controlAccentColor.cgColor)
+            ctx.addPath(shape)
+            ctx.fillPath()
+        } else if pressed {
+            // 눌림 반응 — 시스템 툴바 항목 수준의 옅은 하이라이트
+            ctx.setFillColor(NSColor.white.withAlphaComponent(0.12).cgColor)
+            ctx.addPath(shape)
             ctx.fillPath()
         }
-        super.draw(dirtyRect)   // 아이콘 (contentTintColor 적용)
 
-        // 아이콘 아래 단축키 글자
+        // 아이콘 — 중앙 상단 (상단에서 6..21 영역)
+        if let base = baseIcon {
+            let tint = activeBackground != nil ? NSColor.white : NSColor.white.withAlphaComponent(0.55)
+            let icon = tinted(tint, from: base)
+            let rect = CGRect(x: bounds.midX - icon.size.width / 2,
+                              y: bounds.height - 21 + (15 - icon.size.height) / 2,
+                              width: icon.size.width, height: icon.size.height)
+            icon.draw(in: rect)
+        }
+
+        // 키 글자 — 하단 (아래에서 2..10 영역)
         guard !keyLabel.isEmpty else { return }
         let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedSystemFont(ofSize: 8.5, weight: .semibold),
-            .foregroundColor: NSColor.white.withAlphaComponent(activeBackground != nil ? 0.95 : 0.45),
+            .font: NSFont.monospacedSystemFont(ofSize: 8, weight: .medium),
+            .foregroundColor: NSColor.white.withAlphaComponent(activeBackground != nil ? 0.95 : 0.5),
         ]
         let s = keyLabel.uppercased() as NSString
         let size = s.size(withAttributes: attrs)
-        s.draw(at: CGPoint(x: bounds.midX - size.width / 2, y: bounds.minY + 3), withAttributes: attrs)
+        s.draw(at: CGPoint(x: bounds.midX - size.width / 2, y: bounds.minY + 2), withAttributes: attrs)
+    }
+
+    private func tinted(_ tint: NSColor, from base: NSImage) -> NSImage {
+        if let cached = tintedIcon, let forTint = tintedFor, forTint == tint { return cached }
+        let img = NSImage(size: base.size, flipped: false) { rect in
+            base.draw(in: rect)
+            tint.set()
+            rect.fill(using: .sourceAtop)
+            return true
+        }
+        tintedIcon = img
+        tintedFor = tint
+        return img
     }
 }
 
+/// 색상 스와치 — 20×20 원형. 선택 시 흰 1pt 간격을 두고 accent 2pt 링.
+/// 흰색 스와치는 어두운 HUD에서도 보이도록 어두운 테두리 필수.
 final class ColorSwatchButton: NSButton {
     let color: NSColor
-    var isSelected = false
+    var isSelected = false { didSet { needsDisplay = true } }
 
     init(color: NSColor) {
         self.color = color
         super.init(frame: .zero)
         isBordered = false
+        setAccessibilityLabel("색상")
     }
     required init?(coder: NSCoder) { fatalError() }
 
+    private var isLightSwatch: Bool {
+        guard let c = color.usingColorSpace(.sRGB) else { return false }
+        return c.redComponent > 0.92 && c.greenComponent > 0.92 && c.blueComponent > 0.92
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        let inset: CGFloat = 2
-        let r = CGRect(x: inset, y: inset, width: bounds.width - inset * 2, height: bounds.height - inset * 2)
+        let c = CGPoint(x: bounds.midX, y: bounds.midY)
+        let mainR: CGFloat = 7   // 주 원 지름 14
+        let mainRect = CGRect(x: c.x - mainR, y: c.y - mainR, width: mainR * 2, height: mainR * 2)
+
         ctx.setFillColor(color.cgColor)
-        ctx.fillEllipse(in: r)
-        ctx.setStrokeColor(NSColor.tertiaryLabelColor.cgColor)
+        ctx.fillEllipse(in: mainRect)
+        ctx.setStrokeColor(isLightSwatch ? NSColor(white: 0, alpha: 0.25).cgColor
+                                         : NSColor(white: 1, alpha: 0.25).cgColor)
         ctx.setLineWidth(1)
-        ctx.strokeEllipse(in: r.insetBy(dx: 0.5, dy: 0.5))
+        ctx.strokeEllipse(in: mainRect.insetBy(dx: 0.5, dy: 0.5))
+
         if isSelected {
+            // 흰 간격 1pt (반지름 7..8) + accent 링 2pt (반지름 8..10)
+            ctx.setStrokeColor(NSColor.white.cgColor)
+            ctx.setLineWidth(1)
+            ctx.strokeEllipse(in: CGRect(x: c.x - 7.5, y: c.y - 7.5, width: 15, height: 15))
             ctx.setStrokeColor(NSColor.controlAccentColor.cgColor)
             ctx.setLineWidth(2)
-            ctx.strokeEllipse(in: r.insetBy(dx: -2, dy: -2))
+            ctx.strokeEllipse(in: CGRect(x: c.x - 9, y: c.y - 9, width: 18, height: 18))
         }
     }
 }
@@ -638,6 +711,19 @@ extension EditorTool {
             return "\(label) (\(key.uppercased()))"
         }
         return "\(label) (단축키 해제됨)"
+    }
+}
+
+/// SF 심볼을 지정 색으로 틴트한 이미지 — 커스텀 draw에서 시스템 아이콘을 쓰기 위한 공용 헬퍼.
+func tintedSymbol(_ name: String, pointSize: CGFloat, weight: NSFont.Weight = .medium,
+                  tint: NSColor) -> NSImage? {
+    guard let base = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
+        .withSymbolConfiguration(.init(pointSize: pointSize, weight: weight)) else { return nil }
+    return NSImage(size: base.size, flipped: false) { rect in
+        base.draw(in: rect)
+        tint.set()
+        rect.fill(using: .sourceAtop)
+        return true
     }
 }
 

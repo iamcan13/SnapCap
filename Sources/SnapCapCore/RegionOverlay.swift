@@ -86,8 +86,9 @@ final class RegionOverlayView: NSView {
     var screenFrame: CGRect = .zero
 
     private var dragStart: CGPoint?
-    private var currentRect: CGRect = .zero
-    private var mousePos: CGPoint?
+    /// (테스트 하니스에서 시각 검증할 수 있도록 internal)
+    var currentRect: CGRect = .zero
+    var mousePos: CGPoint?
 
     override var acceptsFirstResponder: Bool { true }
     override var isFlipped: Bool { true }
@@ -152,13 +153,13 @@ final class RegionOverlayView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
 
-        ctx.setFillColor(NSColor(white: 0, alpha: 0.32).cgColor)
+        ctx.setFillColor(NSColor(white: 0, alpha: 0.28).cgColor)
         ctx.fill(bounds)
 
-        // 크로스헤어 가이드 (드래그 전)
+        // 크로스헤어 가이드 (드래그 전) — 1px 흰 0.4
         if currentRect.isEmpty, let m = mousePos {
             let local = globalToLocalPoint(m)
-            ctx.setStrokeColor(NSColor(white: 1, alpha: 0.35).cgColor)
+            ctx.setStrokeColor(NSColor(white: 1, alpha: 0.4).cgColor)
             ctx.setLineWidth(1)
             ctx.beginPath()
             ctx.move(to: CGPoint(x: local.x, y: 0))
@@ -176,25 +177,28 @@ final class RegionOverlayView: NSView {
         ctx.fill(local)
         ctx.setBlendMode(.normal)
 
-        // 테두리
+        // 테두리 — Screenshot.app 톤의 얇고 정밀한 이중 스트로크: 어두운 외곽 1pt + 흰 1.5pt
+        ctx.setStrokeColor(NSColor(white: 0, alpha: 0.5).cgColor)
+        ctx.setLineWidth(1)
+        ctx.stroke(local.insetBy(dx: -1.25, dy: -1.25))
         ctx.setStrokeColor(NSColor.white.cgColor)
-        ctx.setLineWidth(2)
-        ctx.stroke(local.insetBy(dx: 1, dy: 1))
+        ctx.setLineWidth(1.5)
+        ctx.stroke(local)
 
-        // 크기 라벨
+        // 크기 라벨 — 선택 영역 하단-우측 바깥 8pt 간격, 캡슐(라운드 5, 흰 배경 0.95, 검정 monospacedDigit 12)
         let label = "\(Int(currentRect.width)) × \(Int(currentRect.height))" as NSString
-        let font = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .medium)
+        let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
         let attrs: [NSAttributedString.Key: Any] = [
             .font: font, .foregroundColor: NSColor.black,
         ]
         let size = label.size(withAttributes: attrs)
-        var labelRect = CGRect(x: local.minX + 6, y: local.minY + 6,
-                               width: size.width + 16, height: size.height + 8)
-        if labelRect.maxX > bounds.maxX - 8 { labelRect.origin.x = local.maxX - labelRect.width - 6 }
-        if labelRect.minY < 8 { labelRect.origin.y = local.maxY + 8 }
-        ctx.setFillColor(NSColor(white: 1, alpha: 0.92).cgColor)
-        let rounded = NSBezierPath(roundedRect: labelRect, xRadius: 6, yRadius: 6)
-        ctx.addPath(rounded.cgPath)
+        var labelRect = CGRect(x: 0, y: 0, width: size.width + 16, height: size.height + 8)
+        labelRect.origin.x = max(8, min(local.maxX - labelRect.width, bounds.maxX - labelRect.width - 8))
+        labelRect.origin.y = local.maxY + 8
+        if labelRect.maxY > bounds.maxY - 8 { labelRect.origin.y = local.minY - labelRect.height - 8 }   // 아래 공간 없으면 위로
+        if labelRect.minY < 8 { labelRect.origin.y = local.maxY - labelRect.height - 8 }                 // 그래도 안 되면 내부
+        ctx.setFillColor(NSColor(white: 1, alpha: 0.95).cgColor)
+        ctx.addPath(NSBezierPath(roundedRect: labelRect, xRadius: 5, yRadius: 5).cgPath)
         ctx.fillPath()
         label.draw(at: CGPoint(x: labelRect.midX - size.width / 2, y: labelRect.midY - size.height / 2),
                    withAttributes: attrs)
